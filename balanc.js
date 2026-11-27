@@ -22,6 +22,7 @@
     mix: true,        // staré nastavení (do verze 1.1)
     pauseMin: 10,     // „Poslat vše“: náhodná pauza mezi zásilkami od … (s)
     pauseMax: 20,     // … do (s)
+    smallLimit: -1,   // malé vesnice pod tolik bodů balanc vynechá (plní je skript „Suroviny do malých vesnic“); 0 = nevynechávat, -1 = převzít limit z toho skriptu (jinak 3000)
     vopen: true,      // tabulka vesnic (teď → po balancu) rozbalená
     vsort: 'name',    // řazení tabulky vesnic: name = podle názvu, dev = nejdál od cíle první
   };
@@ -44,13 +45,16 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.4';
+  const VERSION = '1.5';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
   if (!['abs', 'avg', 'off'].includes(cfg.mixMode)) cfg.mixMode = cfg.mix === false ? 'off' : 'abs';
   const loadJSON = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } };
   const saveJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* nic */ } };
+  if (!(cfg.smallLimit >= 0)) cfg.smallLimit = Math.max(0, Math.round(+(loadJSON('dkVystavba_' + gd.world, {}) || {}).limit || 3000));
+  // malá vesnice = pod limit bodů (když body neznám, za malou se nebere)
+  const isSmall = (v) => cfg.smallLimit > 0 && v.points != null && v.points < cfg.smallLimit;
   const saveCfg = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (e) { /* nic */ } };
 
   function gameMsg(text, isError) {
@@ -122,6 +126,7 @@
     const head = [...(table.querySelector('tr') || { cells: [] }).cells];
     const storIdx = head.findIndex(th => /sklad|storage|kapacita/i.test(th.textContent) || th.querySelector('img[src*="storage"], .storage'));
     const merIdx = head.findIndex(th => /obchodn|merchant|trader/i.test(th.textContent + ' ' + (th.getAttribute('title') || '')) || th.querySelector('img[src*="market"], img[src*="merchant"], img[src*="trader"], [title*="bchodn"]'));
+    const ptsIdx = head.findIndex(th => /^\s*(body|points)\s*$/i.test(th.textContent));
     const farmIdx = head.findIndex(th => /selsk|farm|statek/i.test(th.textContent + ' ' + (th.getAttribute('title') || '')) || th.querySelector('img[src*="farm"], [title*="elsk"]'));
     const out = [];
     for (const row of table.querySelectorAll('tr')) {
@@ -164,7 +169,8 @@
         });
       }
       const storage = storIdx >= 0 && row.cells[storIdx] ? num(row.cells[storIdx].textContent) || null : null;
-      out.push({ id, name: text.replace(/\s*\(\d{1,3}\|\d{1,3}\).*$/, '').trim(), x: +cm[1], y: +cm[2], ...res, merchants, merchantsAll, storage });
+      const points = ptsIdx >= 0 && row.cells[ptsIdx] ? num(row.cells[ptsIdx].textContent) || null : null;
+      out.push({ id, name: text.replace(/\s*\(\d{1,3}\|\d{1,3}\).*$/, '').trim(), x: +cm[1], y: +cm[2], ...res, merchants, merchantsAll, storage, points });
     }
     return out.length ? out : null;
   }
@@ -186,6 +192,7 @@
           stone: gv.stone != null ? Math.floor(gv.stone) : (v.stone || 0),
           iron: gv.iron != null ? Math.floor(gv.iron) : (v.iron || 0),
           storage: gv.storage_max ? Math.floor(gv.storage_max) : (v.storage || null),
+          points: gv.points != null ? +gv.points : (v.points ?? null),
           merchants: mer ? num(mer.textContent) : (v.merchants ?? 0),
           merchantsAll: merAll ? num(merAll.textContent) : (v.merchantsAll ?? null) });
       } catch (e) {
@@ -206,7 +213,7 @@
       if (p.length < 5 || +p[4] !== +gd.player.id) continue;
       let name = p[1];
       try { name = decodeURIComponent(name.replace(/\+/g, ' ')); } catch (e) { /* nic */ }
-      out.push({ id: +p[0], name, x: +p[2], y: +p[3] });
+      out.push({ id: +p[0], name, x: +p[2], y: +p[3], points: +p[5] || 0 });
     }
     return out;
   }
@@ -325,6 +332,11 @@
       (cur && RES.some(r => gv[r] > 1000 && Math.abs((cur[r] || 0) - gv[r]) > Math.max(2000, gv[r] * 0.2)));
     if (broken) list = await loadViaMarket(list || await loadMyVillageList(), onProgress);
     villages = list.filter(v => !v.err);
+    // body vesnic (kvůli vynechání malých): z přehledu / dat hry, jinak z mapy světa (tam se obnovují asi po hodině)
+    if (cfg.smallLimit > 0 && villages.some(v => v.points == null)) {
+      try { const wp = new Map((await loadMyVillageList()).map(v => [v.id, v.points])); for (const v of villages) if (v.points == null && wp.has(v.id)) v.points = wp.get(v.id); }
+      catch (e) { /* bez bodů se malé vesnice nevynechají */ }
+    }
     loadedAt = Date.now();
     await loadIncoming(onProgress);
     loadWorldSpeed();   // jen pro odhad příjezdu vlastních zásilek, nečeká se na něj
@@ -338,7 +350,7 @@
   // Zásilky: dvojice (přebytek → nedostatek) od nejbližších; omezené obchodníky a nikdy nad cíl příjemce (= nikdy nad sklad).
   function computePlan() {
     const off = new Set(cfg.off.map(Number));
-    const vs = villages.filter(v => !off.has(v.id) && v.storage > 0);
+    const vs = villages.filter(v => !off.has(v.id) && !isSmall(v) && v.storage > 0);
     const plan = { vs, f: {}, ships: [], after: new Map() };
     if (vs.length < 2) return plan;
 
@@ -352,8 +364,9 @@
       for (const r of RES) {
         const target = plan.f[r] * v.storage;
         const diff = have(v, r) - target;
-        // poslat jde jen to, co ve vesnici opravdu leží (co je teprve na cestě, poslat nejde)
-        s[r] = diff > tol ? Math.max(0, Math.min((v[r] || 0) - cfg.reserve, have(v, r) - Math.max(target, cfg.reserve))) : 0;
+        // Poslat jde jen to, co ve vesnici opravdu leží – a jen to, co leží NAD cílem.
+        // Co sem teprve jede, se dál neposílá (dřív se kvůli zásilce na cestě odvezla i zásoba, která ve vesnici ležela).
+        s[r] = diff > tol ? Math.max(0, (v[r] || 0) - Math.max(target, cfg.reserve)) : 0;
         d[r] = -diff > tol ? -diff : 0;
       }
       sur.set(v, s); def.set(v, d);
@@ -679,6 +692,7 @@
             <option value="avg">podle průměru účtu (jako do verze 1.1)</option>
             <option value="off">nevyrovnávat – každá surovina zvlášť</option></select></label>
           <label>Min. zásilka <input type="number" data-min min="0" step="500" style="width:70px"></label>
+          <label title="Vesnice pod tolik bodů balanc úplně vynechá – nebere z nich ani jim neposílá. Plní je skript „Suroviny do malých vesnic“ a balanc by z nich suroviny zase odvážel. 0 = nevynechávat žádnou.">Malé vesnice pod <input type="number" data-small min="0" step="500" style="width:70px"> bodů vynechat</label>
           <label>Nosnost obchodníka <input type="number" data-cap min="100" step="100" style="width:70px"></label>
           <label>Pauza u „Poslat vše“ <input type="number" data-pmin min="0" style="width:50px"> – <input type="number" data-pmax min="0" style="width:50px"> s</label>
         </div>
@@ -715,6 +729,7 @@
     bindNum('[data-reserve]', 'reserve', 0);
     bindNum('[data-tol]', 'tolerance', 0);
     bindNum('[data-min]', 'minSend', 0);
+    bindNum('[data-small]', 'smallLimit', 0);
     bindNum('[data-cap]', 'cap', 100);
     bindNum('[data-pmin]', 'pauseMin', 0);
     bindNum('[data-pmax]', 'pauseMax', 0);
@@ -761,9 +776,10 @@
 
   // Jak vesnice dopadne po balancu: u každé suroviny 0 = v cíli, +1 = zůstane nad cílem, -1 = pod cílem; a proč.
   function villageInfo(v, off) {
-    const inn = !off.has(v.id);
+    const small = isSmall(v);
+    const inn = !off.has(v.id) && !small;
     const af = plan.after.get(v);
-    const out = { inn, st: { wood: 0, stone: 0, iron: 0 }, bad: [], dev: -1, note: '' };
+    const out = { inn, small, st: { wood: 0, stone: 0, iron: 0 }, bad: [], dev: -1, note: small ? `malá vesnice (${fmt(v.points)} bodů) – balanc ji vynechává` : '' };
     if (!inn || !af || plan.vs.length < 2 || !(v.storage > 0)) return out;
     const tol = cfg.tolerance / 100 + 0.005;   // + půl procenta na zaokrouhlení
     const lvl = (r) => af[r] / v.storage;
@@ -781,11 +797,13 @@
     if (over.length) {
       const names = over.map(low).join(', ');
       const left = plan.merLeft ? plan.merLeft.get(v) || 0 : 0;
-      const wayOnly = over.filter(r => (v[r] || 0) - cfg.reserve < 1000 && v.inc && v.inc[r] > 0);
-      if (!v.merchantsAll && !v.merchants) notes.push(`▲ ${names}: vesnice nemá obchodníky, nic poslat nemůže`);
+      const sentR = (r) => (plan.sent && plan.sent.get(v) ? plan.sent.get(v)[r] : 0);
+      // to, co ve vesnici teď leží, po odeslání neklesne pod cíl → navíc je jen to, co sem teprve jede
+      const wayOnly = over.filter(r => v.inc && v.inc[r] > 0 && ((v[r] || 0) - sentR(r)) / v.storage <= plan.f[r] + tol);
+      if (wayOnly.length === over.length) notes.push(`▲ ${names}: to navíc sem teprve jede – co je na cestě, se dál neposílá`);
+      else if (!v.merchantsAll && !v.merchants) notes.push(`▲ ${names}: vesnice nemá obchodníky, nic poslat nemůže`);
       else if (left <= 0) notes.push(`▲ ${names}: došli obchodníci (${v.merchants ? `všech ${v.merchants} volných` + (v.merchantsAll ? ' z ' + v.merchantsAll : '') + ' už je v plánu' : 'žádný volný' + (v.merchantsAll ? ' z ' + v.merchantsAll : '')})`);
-      else if (wayOnly.length === over.length) notes.push(`▲ ${names}: přebytek je teprve na cestě sem, poslat dál zatím nejde`);
-      else if (cfg.reserve > 0 && over.every(r => (v[r] || 0) - (plan.sent && plan.sent.get(v) ? plan.sent.get(v)[r] : 0) <= cfg.reserve + 999)) notes.push(`▲ ${names}: víc nejde kvůli rezervě ${fmt(cfg.reserve)}`);
+      else if (cfg.reserve > 0 && over.every(r => (v[r] || 0) - sentR(r) <= cfg.reserve + 999)) notes.push(`▲ ${names}: víc nejde kvůli rezervě ${fmt(cfg.reserve)}`);
       else notes.push(`▲ ${names}: přebytek nemá kdo vzít (ostatní jsou plné, drží je pravidlo mezi surovinami, nebo by zásilka byla pod minimum)`);
     }
     if (under.length) {
@@ -796,7 +814,7 @@
       const free = under.filter(r => !held.includes(r));
       for (const r of free) {
         const stuck = plan.surStuck ? plan.surStuck[r] : 0, avail = plan.surFree ? plan.surFree[r] : 0;
-        if (avail < Math.max(100, cfg.minSend) && stuck >= 1000) notes.push(`▼ ${low(r)}: vesnicím, které ${r === 'stone' ? 'ji' : 'ho'} mají navíc, došli obchodníci`);
+        if ((avail < Math.max(100, cfg.minSend) && stuck >= 1000) || stuck > avail * 2) notes.push(`▼ ${low(r)}: vesnicím, které ${r === 'stone' ? 'ji' : 'ho'} mají navíc, došli obchodníci`);
         else if (avail < Math.max(100, cfg.minSend)) notes.push(`▼ ${low(r)}: nikdo ${r === 'stone' ? 'ji' : 'ho'} nemá navíc (ostatní jsou v toleranci)`);
         else notes.push(`▼ ${low(r)}: zbylé přebytky jinde jsou malé (zásilka by byla pod minimum)`);
       }
@@ -828,6 +846,7 @@
         (cfg.mixMode === 'abs' ? `<div class="o">⚖️ Přísně mezi surovinami: do vesnice nejde surovina, které tam je víc než té, které má nejmíň (v % skladu, rezerva 1 %). Když železo není odkud vzít, nejde tam ani dřevo a hlína.</div>`
           : cfg.mixMode === 'avg' ? `<div class="o">⚖️ Mezi surovinami podle průměru účtu: každá surovina se dorovnává na své průměrné % skladu, nedostatková má přednost.</div>` : '') +
         wayHtml() +
+        (villages.some(isSmall) ? `<div>🏠 <b>${villages.filter(isSmall).length}</b> malých vesnic (pod ${fmt(cfg.smallLimit)} bodů) je mimo balanc – nebere se z nich ani se jim neposílá (plní je skript „Suroviny do malých vesnic“).</div>` : '') +
         (todo.length && Date.now() - loadedAt > STALE_MS ? `<div class="warn">⏱ Údaje jsou ${Math.round((Date.now() - loadedAt) / 60000)} min staré. „Poslat vše“ si je napřed načte znovu; při posílání po jedné klikni na „Načíst vesnice“.</div>` : '') +
         (failedCount() ? `<div class="warn">❌ Nepovedlo se ${failedCount()} zásilek – důvod je u každé v seznamu.</div>` : '') +
         `<div class="o">Nikdy se nepošle víc, než se vejde do skladu příjemce. Když zásilka neprojde, skript si ověří skutečný stav vesnice a pošle, co opravdu jde.</div>`;
@@ -850,7 +869,7 @@
       order.map(v => {
         const vi = info.get(v), inn = vi.inn;
         const af = plan.after.get(v);
-        return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-vid="${v.id}"${inn ? ' checked' : ''}></td>
+        return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-vid="${v.id}"${inn ? ' checked' : ''}${vi.small ? ' disabled title="Malá vesnice – vynechává se (limit bodů je v nastavení)"' : ''}></td>
           <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span></td>
           <td class="n" data-l="Sklad">${fmt(v.storage)}</td>
           ${RES.map(r => `<td data-l="${RES_NAME[r]}">${bar(pct(v[r], v.storage), r)}${pct(v[r], v.storage)} %` +
