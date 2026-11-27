@@ -22,6 +22,8 @@
     mix: true,        // staré nastavení (do verze 1.1)
     pauseMin: 10,     // „Poslat vše“: náhodná pauza mezi zásilkami od … (s)
     pauseMax: 20,     // … do (s)
+    vopen: true,      // tabulka vesnic (teď → po balancu) rozbalená
+    vsort: 'name',    // řazení tabulky vesnic: name = podle názvu, dev = nejdál od cíle první
   };
   const RES = ['wood', 'stone', 'iron'];
   const RES_NAME = { wood: 'Dřevo', stone: 'Hlína', iron: 'Železo' };
@@ -42,7 +44,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.3';
+  const VERSION = '1.4';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -509,6 +511,10 @@
       }
     }
     for (const sh of ships.values()) { sh.total = sh.send.wood + sh.send.stone + sh.send.iron; sh.merchants = Math.ceil(sh.total / cfg.cap); }
+    // pro přehled vesnic: volní obchodníci po naplánování, kolik každá vesnice odešle a kolik přebytku zůstalo (u vesnic s obchodníky / bez nich)
+    plan.merLeft = merLeft; plan.sent = out;
+    plan.surFree = Z(); plan.surStuck = Z();
+    for (const v of vs) for (const r of RES) { const x = Math.max(0, sur.get(v)[r]); if (merLeft.get(v) > 0) plan.surFree[r] += x; else plan.surStuck[r] += x; }
     plan.ships = [...ships.values()].filter(sh => sh.total > 0).sort((x, y) => x.d - y.d);
 
     // stav po balancu a po doručení všeho, co je na cestě (pro přehled vesnic)
@@ -611,6 +617,9 @@
       #dkb .o{color:#6b5a3a;font-size:11px}
       #dkb .warn{color:#8b0000}
       #dkb .why{color:#8b0000;font-size:11px;white-space:normal}
+      #dkb b.good{color:#1d6b1d}
+      #dkb b.bad{color:#b35a00}
+      #dkb td.note{white-space:normal;font-size:11px;color:#6b3a00;min-width:150px;max-width:340px}
       #dkb details{margin-bottom:8px}
       #dkb summary{cursor:pointer;font-weight:bold;padding:4px 0}
       #dkb table{width:100%;border-collapse:collapse}
@@ -644,6 +653,8 @@
         /* buňky vedle sebe -> karta má 2–3 řádky místo 6 */
         #dkb td{display:inline-block;border:none;padding:1px 8px 1px 0;white-space:nowrap;vertical-align:middle}
         #dkb td.n{text-align:left}
+        #dkb td.note{display:block;max-width:none;min-width:0}
+        #dkb td.note:empty{display:none}
         #dkb td[data-l]::before{content:attr(data-l) ': ';color:#6b5a3a;font-size:10px}
         #dkb td:last-child .btn{padding:3px 10px}
         #dkb .sum{padding:4px 6px;font-size:12px}
@@ -676,8 +687,9 @@
           <button type="button" class="btn" data-load>🔄 Načíst vesnice</button>
         </div>
         <div class="sum" data-sum>Klikni na „Načíst vesnice“.</div>
-        <details data-vbox><summary>Vesnice v balancu (zaškrtni, které se účastní)</summary>
-          <div class="row2" style="margin-top:4px"><button type="button" class="btn" data-all>✔ všechny</button><button type="button" class="btn" data-none>✖ žádná</button></div>
+        <details data-vbox${cfg.vopen !== false ? ' open' : ''}><summary data-vsum>Vesnice v balancu (zaškrtni, které se účastní)</summary>
+          <div class="row2" style="margin-top:4px"><button type="button" class="btn" data-all>✔ všechny</button><button type="button" class="btn" data-none>✖ žádná</button>
+            <label>Řadit <select data-vsort><option value="name">podle názvu</option><option value="dev">nejdál od cíle první</option></select></label></div>
           <div data-vlist></div></details>
         <div data-slist></div>
       </div>
@@ -706,6 +718,11 @@
     bindNum('[data-cap]', 'cap', 100);
     bindNum('[data-pmin]', 'pauseMin', 0);
     bindNum('[data-pmax]', 'pauseMax', 0);
+    const vbox = ui.q('[data-vbox]');
+    vbox.addEventListener('toggle', () => { if (cfg.vopen !== vbox.open) { cfg.vopen = vbox.open; saveCfg(); } });
+    const vsortSel = ui.q('[data-vsort]');
+    vsortSel.value = cfg.vsort === 'dev' ? 'dev' : 'name';
+    vsortSel.onchange = () => { cfg.vsort = vsortSel.value; saveCfg(); render(); };
     const mixSel = ui.q('[data-mixmode]');
     mixSel.value = cfg.mixMode;
     mixSel.onchange = () => { cfg.mixMode = mixSel.value; cfg.mix = cfg.mixMode !== 'off'; saveCfg(); replan(); };
@@ -742,6 +759,53 @@
     render();
   }
 
+  // Jak vesnice dopadne po balancu: u každé suroviny 0 = v cíli, +1 = zůstane nad cílem, -1 = pod cílem; a proč.
+  function villageInfo(v, off) {
+    const inn = !off.has(v.id);
+    const af = plan.after.get(v);
+    const out = { inn, st: { wood: 0, stone: 0, iron: 0 }, bad: [], dev: -1, note: '' };
+    if (!inn || !af || plan.vs.length < 2 || !(v.storage > 0)) return out;
+    const tol = cfg.tolerance / 100 + 0.005;   // + půl procenta na zaokrouhlení
+    const lvl = (r) => af[r] / v.storage;
+    out.dev = 0;
+    for (const r of RES) {
+      const d = lvl(r) - plan.f[r];
+      out.dev = Math.max(out.dev, Math.abs(d));
+      if (d > tol) out.st[r] = 1; else if (-d > tol) out.st[r] = -1;
+      if (out.st[r]) out.bad.push(r);
+    }
+    if (!out.bad.length) return out;
+    const low = (r) => RES_NAME[r].toLowerCase();
+    const notes = [];
+    const over = RES.filter(r => out.st[r] > 0), under = RES.filter(r => out.st[r] < 0);
+    if (over.length) {
+      const names = over.map(low).join(', ');
+      const left = plan.merLeft ? plan.merLeft.get(v) || 0 : 0;
+      const wayOnly = over.filter(r => (v[r] || 0) - cfg.reserve < 1000 && v.inc && v.inc[r] > 0);
+      if (!v.merchantsAll && !v.merchants) notes.push(`▲ ${names}: vesnice nemá obchodníky, nic poslat nemůže`);
+      else if (left <= 0) notes.push(`▲ ${names}: došli obchodníci (${v.merchants ? `všech ${v.merchants} volných` + (v.merchantsAll ? ' z ' + v.merchantsAll : '') + ' už je v plánu' : 'žádný volný' + (v.merchantsAll ? ' z ' + v.merchantsAll : '')})`);
+      else if (wayOnly.length === over.length) notes.push(`▲ ${names}: přebytek je teprve na cestě sem, poslat dál zatím nejde`);
+      else if (cfg.reserve > 0 && over.every(r => (v[r] || 0) - (plan.sent && plan.sent.get(v) ? plan.sent.get(v)[r] : 0) <= cfg.reserve + 999)) notes.push(`▲ ${names}: víc nejde kvůli rezervě ${fmt(cfg.reserve)}`);
+      else notes.push(`▲ ${names}: přebytek nemá kdo vzít (ostatní jsou plné, drží je pravidlo mezi surovinami, nebo by zásilka byla pod minimum)`);
+    }
+    if (under.length) {
+      const abs = cfg.mixMode === 'abs';
+      const lowest = RES.slice().sort((a, b) => lvl(a) - lvl(b))[0];
+      // přísné pravidlo drží surovinu nejvýš 1 % skladu nad tou, které je ve vesnici nejmíň
+      const held = abs ? under.filter(r => r !== lowest && lvl(r) >= lvl(lowest) + 0.006) : [];
+      const free = under.filter(r => !held.includes(r));
+      for (const r of free) {
+        const stuck = plan.surStuck ? plan.surStuck[r] : 0, avail = plan.surFree ? plan.surFree[r] : 0;
+        if (avail < Math.max(100, cfg.minSend) && stuck >= 1000) notes.push(`▼ ${low(r)}: vesnicím, které ${r === 'stone' ? 'ji' : 'ho'} mají navíc, došli obchodníci`);
+        else if (avail < Math.max(100, cfg.minSend)) notes.push(`▼ ${low(r)}: nikdo ${r === 'stone' ? 'ji' : 'ho'} nemá navíc (ostatní jsou v toleranci)`);
+        else notes.push(`▼ ${low(r)}: zbylé přebytky jinde jsou malé (zásilka by byla pod minimum)`);
+      }
+      if (held.length) notes.push(`▼ ${held.map(low).join(', ')}: víc nedostane, dokud nedostane ${{ wood: 'dřevo', stone: 'hlínu', iron: 'železo' }[lowest]} (přísné pravidlo mezi surovinami)`);
+    }
+    out.note = notes.join(' · ');
+    return out;
+  }
+
   const bar = (p, r) => `<span class="bar"><i style="width:${Math.min(100, p)}%;background:${RES_COLOR[r]}"></i></span>`;
 
   function render() {
@@ -749,7 +813,7 @@
     const sumEl = ui.q('[data-sum]');
     const vlist = ui.q('[data-vlist]');
     const slist = ui.q('[data-slist]');
-    if (!villages.length) { sumEl.textContent = 'Klikni na „Načíst vesnice“.'; vlist.innerHTML = ''; slist.innerHTML = ''; updateButtons(); return; }
+    if (!villages.length) { sumEl.textContent = 'Klikni na „Načíst vesnice“.'; vlist.innerHTML = ''; slist.innerHTML = ''; ui.q('[data-vsum]').textContent = 'Vesnice v balancu (zaškrtni, které se účastní)'; updateButtons(); return; }
 
     const off = new Set(cfg.off.map(Number));
     const todo = plan.ships.filter(s => !sent.has(s.key));
@@ -768,18 +832,32 @@
         (failedCount() ? `<div class="warn">❌ Nepovedlo se ${failedCount()} zásilek – důvod je u každé v seznamu.</div>` : '') +
         `<div class="o">Nikdy se nepošle víc, než se vejde do skladu příjemce. Když zásilka neprojde, skript si ověří skutečný stav vesnice a pošle, co opravdu jde.</div>`;
 
-    // vesnice: zaplnění teď → po balancu
-    vlist.innerHTML = `<table><thead><tr><th></th><th>Vesnice</th><th>Sklad</th>${RES.map(r => `<th>${RES_NAME[r]} teď → potom</th>`).join('')}<th>Obch.</th></tr></thead><tbody>${
-      villages.slice().sort((a, b) => a.name.localeCompare(b.name, 'cs')).map(v => {
-        const inn = !off.has(v.id);
+    // vesnice: zaplnění teď → po balancu, jestli skončí v cíli, a když ne, tak proč
+    const info = new Map(villages.map(v => [v, villageInfo(v, off)]));
+    const inPlan = villages.filter(v => info.get(v).inn && plan.after.get(v));
+    const offTarget = inPlan.filter(v => info.get(v).bad.length).length;
+    const order = villages.slice().sort((a, b) => {
+      if (cfg.vsort === 'dev') { const d = info.get(b).dev - info.get(a).dev; if (Math.abs(d) > 1e-9) return d; }
+      return a.name.localeCompare(b.name, 'cs');
+    });
+    ui.q('[data-vsum]').innerHTML = inPlan.length < 2 ? 'Vesnice v balancu (zaškrtni, které se účastní)'
+      : `📊 Vesnice: kolik % skladu teď → kolik po balancu · <span style="color:#1d6b1d">${inPlan.length - offTarget} v cíli</span>` +
+        (offTarget ? ` · <span style="color:#b35a00">${offTarget} mimo cíl</span>` : '');
+    vlist.innerHTML = `<div class="o" style="margin-bottom:4px"><b style="color:#1d6b1d">Zeleně</b> = po balancu a po dojetí všeho, co je na cestě, bude vesnice v cíli (±${cfg.tolerance} % skladu). ` +
+      `<b style="color:#b35a00">Oranžově</b> ▲ = zůstane nad cílem, ▼ = pod cílem – proč, je v poznámce.</div>` +
+      `<table><thead><tr><th></th><th>Vesnice</th><th>Sklad</th>${RES.map(r => `<th>${RES_NAME[r]} teď → potom` +
+        (plan.vs.length >= 2 ? ` <span style="font-weight:normal">(cíl ${pct(plan.f[r], 1)} %)</span>` : '') + '</th>').join('')}<th>Obch.</th><th>Poznámka</th></tr></thead><tbody>${
+      order.map(v => {
+        const vi = info.get(v), inn = vi.inn;
         const af = plan.after.get(v);
         return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-vid="${v.id}"${inn ? ' checked' : ''}></td>
           <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span></td>
           <td class="n" data-l="Sklad">${fmt(v.storage)}</td>
           ${RES.map(r => `<td data-l="${RES_NAME[r]}">${bar(pct(v[r], v.storage), r)}${pct(v[r], v.storage)} %` +
-            (af && inn ? ` → <b>${pct(af[r], v.storage)} %</b>` : '') +
+            (af && inn ? ` → <b class="${vi.st[r] ? 'bad' : 'good'}">${pct(af[r], v.storage)} %${vi.st[r] > 0 ? ' ▲' : vi.st[r] < 0 ? ' ▼' : ''}</b>` : '') +
             (v.inc && v.inc[r] ? ` <span class="o" title="Na cestě do vesnice">🚚 +${fmt(v.inc[r])}</span>` : '') + '</td>').join('')}
-          <td class="n" data-l="Obchodníci">${v.merchants ?? '?'}${v.merchantsAll ? '/' + v.merchantsAll : ''}</td></tr>`;
+          <td class="n" data-l="Obchodníci">${v.merchants ?? '?'}${v.merchantsAll ? '/' + v.merchantsAll : ''}</td>
+          <td class="note"${vi.note ? ' data-l="Proč"' : ''}>${esc(vi.note)}</td></tr>`;
       }).join('')}</tbody></table>`;
     vlist.querySelectorAll('[data-vid]').forEach(cb => {
       cb.onchange = () => {
