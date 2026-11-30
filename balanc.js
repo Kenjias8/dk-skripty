@@ -22,7 +22,10 @@
     mix: true,        // staré nastavení (do verze 1.1)
     pauseMin: 10,     // „Poslat vše“: náhodná pauza mezi zásilkami od … (s)
     pauseMax: 20,     // … do (s)
-    smallLimit: -1,   // malé vesnice pod tolik bodů balanc vynechá (plní je skript „Suroviny do malých vesnic“); 0 = nevynechávat, -1 = převzít limit z toho skriptu (jinak 3000)
+    smallLimit: -1,   // malé vesnice = pod tolik bodů; 0 = žádné zvláštní zacházení, -1 = převzít limit ze skriptu „Suroviny do malých vesnic“ (jinak 3000)
+    smallRule: 'keep',// co s malými vesnicemi: keep = doplňovat + pryč posílat jen to, co mají nad smallKeep % skladu; recv = jen doplňovat; skip = úplně vynechat
+    smallKeep: 70,    // (keep) malá vesnice nikdy neklesne pod tolik % skladu
+    smallSendPts: 1000, // (keep) pryč posílá až malá vesnice od tolika bodů; menší se jen doplňují
     vopen: true,      // tabulka vesnic (teď → po balancu) rozbalená
     vsort: 'name',    // řazení tabulky vesnic: name = podle názvu, dev = nejdál od cíle první
   };
@@ -45,7 +48,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.5';
+  const VERSION = '1.7';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -55,6 +58,11 @@
   if (!(cfg.smallLimit >= 0)) cfg.smallLimit = Math.max(0, Math.round(+(loadJSON('dkVystavba_' + gd.world, {}) || {}).limit || 3000));
   // malá vesnice = pod limit bodů (když body neznám, za malou se nebere)
   const isSmall = (v) => cfg.smallLimit > 0 && v.points != null && v.points < cfg.smallLimit;
+  const smallSkip = (v) => isSmall(v) && cfg.smallRule === 'skip';   // úplně mimo balanc
+  // posílá jen to, co má nad smallKeep % skladu (od smallSendPts bodů)
+  const smallKeepV = (v) => isSmall(v) && cfg.smallRule !== 'skip' && cfg.smallRule !== 'recv' && v.points >= cfg.smallSendPts;
+  // jen příjem: doplňuje se, ale nic z ní neodchází
+  const smallRecv = (v) => isSmall(v) && cfg.smallRule !== 'skip' && !smallKeepV(v);
   const saveCfg = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (e) { /* nic */ } };
 
   function gameMsg(text, isError) {
@@ -350,7 +358,7 @@
   // Zásilky: dvojice (přebytek → nedostatek) od nejbližších; omezené obchodníky a nikdy nad cíl příjemce (= nikdy nad sklad).
   function computePlan() {
     const off = new Set(cfg.off.map(Number));
-    const vs = villages.filter(v => !off.has(v.id) && !isSmall(v) && v.storage > 0);
+    const vs = villages.filter(v => !off.has(v.id) && !smallSkip(v) && v.storage > 0);
     const plan = { vs, f: {}, ships: [], after: new Map() };
     if (vs.length < 2) return plan;
 
@@ -366,7 +374,10 @@
         const diff = have(v, r) - target;
         // Poslat jde jen to, co ve vesnici opravdu leží – a jen to, co leží NAD cílem.
         // Co sem teprve jede, se dál neposílá (dřív se kvůli zásilce na cestě odvezla i zásoba, která ve vesnici ležela).
-        s[r] = diff > tol ? Math.max(0, (v[r] || 0) - Math.max(target, cfg.reserve)) : 0;
+        // Z malé vesnice (pod limit bodů) se neposílá nic – jen se doplňuje.
+        // Malá vesnice od určitých bodů posílá jen to, co má nad smallKeep % skladu (pod tu hranici nikdy neklesne).
+        const floor = smallKeepV(v) ? v.storage * cfg.smallKeep / 100 : 0;
+        s[r] = diff > tol && !smallRecv(v) ? Math.max(0, (v[r] || 0) - Math.max(target, cfg.reserve, floor)) : 0;
         d[r] = -diff > tol ? -diff : 0;
       }
       sur.set(v, s); def.set(v, d);
@@ -692,7 +703,10 @@
             <option value="avg">podle průměru účtu (jako do verze 1.1)</option>
             <option value="off">nevyrovnávat – každá surovina zvlášť</option></select></label>
           <label>Min. zásilka <input type="number" data-min min="0" step="500" style="width:70px"></label>
-          <label title="Vesnice pod tolik bodů balanc úplně vynechá – nebere z nich ani jim neposílá. Plní je skript „Suroviny do malých vesnic“ a balanc by z nich suroviny zase odvážel. 0 = nevynechávat žádnou.">Malé vesnice pod <input type="number" data-small min="0" step="500" style="width:70px"> bodů vynechat</label>
+          <label title="Malá vesnice = pod tolik bodů. „Posílat jen nad … % skladu“: balanc ji doplňuje a pryč z ní bere jen to, co má nad zadané % skladu (pod tu hranici nikdy neklesne). „Jen doplňovat“: nic z ní nebere. „Úplně vynechat“: nebere z ní ani jí neposílá. 0 bodů = malé vesnice se neřeší, berou se jako ostatní.">Malé vesnice pod <input type="number" data-small min="0" step="500" style="width:70px"> bodů
+            <select data-smallmode><option value="keep">doplňovat, posílat jen nad … % skladu</option><option value="recv">jen doplňovat (nic z nich neposílat)</option><option value="skip">úplně vynechat</option></select></label>
+          <label title="Platí pro volbu „posílat jen nad … % skladu“: malá vesnice pošle pryč jen to, co má nad tolik % skladu. Pod tuhle hranici nikdy neklesne.">nechat jim <input type="number" data-smallkeep min="0" max="100" step="5" style="width:55px"> % skladu</label>
+          <label title="Platí pro volbu „posílat jen nad … % skladu“: pryč posílají až malé vesnice od tolika bodů. Menší se jen doplňují.">posílat až od <input type="number" data-smallpts min="0" step="500" style="width:70px"> bodů</label>
           <label>Nosnost obchodníka <input type="number" data-cap min="100" step="100" style="width:70px"></label>
           <label>Pauza u „Poslat vše“ <input type="number" data-pmin min="0" style="width:50px"> – <input type="number" data-pmax min="0" style="width:50px"> s</label>
         </div>
@@ -730,6 +744,11 @@
     bindNum('[data-tol]', 'tolerance', 0);
     bindNum('[data-min]', 'minSend', 0);
     bindNum('[data-small]', 'smallLimit', 0);
+    const smSel = ui.q('[data-smallmode]');
+    smSel.value = ['skip', 'recv'].includes(cfg.smallRule) ? cfg.smallRule : 'keep';
+    smSel.onchange = () => { cfg.smallRule = smSel.value; saveCfg(); replan(); };
+    bindNum('[data-smallkeep]', 'smallKeep', 0);
+    bindNum('[data-smallpts]', 'smallSendPts', 0);
     bindNum('[data-cap]', 'cap', 100);
     bindNum('[data-pmin]', 'pauseMin', 0);
     bindNum('[data-pmax]', 'pauseMax', 0);
@@ -776,10 +795,10 @@
 
   // Jak vesnice dopadne po balancu: u každé suroviny 0 = v cíli, +1 = zůstane nad cílem, -1 = pod cílem; a proč.
   function villageInfo(v, off) {
-    const small = isSmall(v);
+    const small = smallSkip(v), recvOnly = smallRecv(v), keep = smallKeepV(v);
     const inn = !off.has(v.id) && !small;
     const af = plan.after.get(v);
-    const out = { inn, small, st: { wood: 0, stone: 0, iron: 0 }, bad: [], dev: -1, note: small ? `malá vesnice (${fmt(v.points)} bodů) – balanc ji vynechává` : '' };
+    const out = { inn, small, recvOnly, keep, st: { wood: 0, stone: 0, iron: 0 }, bad: [], dev: -1, note: small ? `malá vesnice (${fmt(v.points)} bodů) – balanc ji vynechává` : '' };
     if (!inn || !af || plan.vs.length < 2 || !(v.storage > 0)) return out;
     const tol = cfg.tolerance / 100 + 0.005;   // + půl procenta na zaokrouhlení
     const lvl = (r) => af[r] / v.storage;
@@ -800,7 +819,9 @@
       const sentR = (r) => (plan.sent && plan.sent.get(v) ? plan.sent.get(v)[r] : 0);
       // to, co ve vesnici teď leží, po odeslání neklesne pod cíl → navíc je jen to, co sem teprve jede
       const wayOnly = over.filter(r => v.inc && v.inc[r] > 0 && ((v[r] || 0) - sentR(r)) / v.storage <= plan.f[r] + tol);
-      if (wayOnly.length === over.length) notes.push(`▲ ${names}: to navíc sem teprve jede – co je na cestě, se dál neposílá`);
+      if (recvOnly) notes.push(`▲ ${names}: malá vesnice (${fmt(v.points)} bodů) – jen se doplňuje, pryč se z ní neposílá`);
+      else if (keep && over.every(r => ((v[r] || 0) - sentR(r)) / v.storage <= cfg.smallKeep / 100 + 0.025)) notes.push(`▲ ${names}: malá vesnice (${fmt(v.points)} bodů) – posílá jen to, co má nad ${cfg.smallKeep} % skladu`);
+      else if (wayOnly.length === over.length) notes.push(`▲ ${names}: to navíc sem teprve jede – co je na cestě, se dál neposílá`);
       else if (!v.merchantsAll && !v.merchants) notes.push(`▲ ${names}: vesnice nemá obchodníky, nic poslat nemůže`);
       else if (left <= 0) notes.push(`▲ ${names}: došli obchodníci (${v.merchants ? `všech ${v.merchants} volných` + (v.merchantsAll ? ' z ' + v.merchantsAll : '') + ' už je v plánu' : 'žádný volný' + (v.merchantsAll ? ' z ' + v.merchantsAll : '')})`);
       else if (cfg.reserve > 0 && over.every(r => (v[r] || 0) - sentR(r) <= cfg.reserve + 999)) notes.push(`▲ ${names}: víc nejde kvůli rezervě ${fmt(cfg.reserve)}`);
@@ -846,7 +867,10 @@
         (cfg.mixMode === 'abs' ? `<div class="o">⚖️ Přísně mezi surovinami: do vesnice nejde surovina, které tam je víc než té, které má nejmíň (v % skladu, rezerva 1 %). Když železo není odkud vzít, nejde tam ani dřevo a hlína.</div>`
           : cfg.mixMode === 'avg' ? `<div class="o">⚖️ Mezi surovinami podle průměru účtu: každá surovina se dorovnává na své průměrné % skladu, nedostatková má přednost.</div>` : '') +
         wayHtml() +
-        (villages.some(isSmall) ? `<div>🏠 <b>${villages.filter(isSmall).length}</b> malých vesnic (pod ${fmt(cfg.smallLimit)} bodů) je mimo balanc – nebere se z nich ani se jim neposílá (plní je skript „Suroviny do malých vesnic“).</div>` : '') +
+        (villages.some(isSmall) ? `<div>🏠 <b>${villages.filter(isSmall).length}</b> malých vesnic (pod ${fmt(cfg.smallLimit)} bodů) ` +
+          (cfg.smallRule === 'skip' ? 'je mimo balanc – nebere se z nich ani se jim neposílá.'
+            : cfg.smallRule === 'recv' ? 'se jen doplňuje – balanc do nich posílá, ale nic z nich nebere.'
+              : `se doplňuje; pryč posílají jen to, co mají nad ${cfg.smallKeep} % skladu` + (cfg.smallSendPts > 0 ? `, a jen ty od ${fmt(cfg.smallSendPts)} bodů` : '') + '.') + '</div>' : '') +
         (todo.length && Date.now() - loadedAt > STALE_MS ? `<div class="warn">⏱ Údaje jsou ${Math.round((Date.now() - loadedAt) / 60000)} min staré. „Poslat vše“ si je napřed načte znovu; při posílání po jedné klikni na „Načíst vesnice“.</div>` : '') +
         (failedCount() ? `<div class="warn">❌ Nepovedlo se ${failedCount()} zásilek – důvod je u každé v seznamu.</div>` : '') +
         `<div class="o">Nikdy se nepošle víc, než se vejde do skladu příjemce. Když zásilka neprojde, skript si ověří skutečný stav vesnice a pošle, co opravdu jde.</div>`;
@@ -870,7 +894,7 @@
         const vi = info.get(v), inn = vi.inn;
         const af = plan.after.get(v);
         return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-vid="${v.id}"${inn ? ' checked' : ''}${vi.small ? ' disabled title="Malá vesnice – vynechává se (limit bodů je v nastavení)"' : ''}></td>
-          <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span></td>
+          <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span>${vi.recvOnly && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc do ní posílá, ale nic z ní nebere.">🏠 jen příjem</span>` : ''}${vi.keep && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc ji doplňuje a pryč z ní posílá jen to, co má nad ${cfg.smallKeep} % skladu.">🏠 drží ${cfg.smallKeep} %</span>` : ''}</td>
           <td class="n" data-l="Sklad">${fmt(v.storage)}</td>
           ${RES.map(r => `<td data-l="${RES_NAME[r]}">${bar(pct(v[r], v.storage), r)}${pct(v[r], v.storage)} %` +
             (af && inn ? ` → <b class="${vi.st[r] ? 'bad' : 'good'}">${pct(af[r], v.storage)} %${vi.st[r] > 0 ? ' ▲' : vi.st[r] < 0 ? ' ▼' : ''}</b>` : '') +
