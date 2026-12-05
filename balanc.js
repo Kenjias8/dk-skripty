@@ -53,7 +53,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.9';
+  const VERSION = '1.10';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -533,7 +533,11 @@
     pairs.sort((x, y) => ((plan.prio.has(y.b.id) ? 1 : 0) - (plan.prio.has(x.b.id) ? 1 : 0)) || x.d - y.d);
 
     if (cfg.mixMode === 'off') {
-      // každá surovina zvlášť
+      // každá surovina zvlášť (upřednostněné vesnice od nejprázdnější)
+      if (plan.prio.size) {
+        const fill = (v) => Math.min(...RES.map(r => have(v, r) / v.storage));
+        pairs.sort((x, y) => ((plan.prio.has(y.b.id) ? 1 : 0) - (plan.prio.has(x.b.id) ? 1 : 0)) || (plan.prio.has(x.b.id) ? fill(x.b) - fill(y.b) : 0) || x.d - y.d);
+      }
       for (const { a, b, d } of pairs) {
         const sa = sur.get(a), db = def.get(b);
         const cap = capFor(a, b);
@@ -569,10 +573,11 @@
       const den = (v, r) => (ABS ? v.storage * wOf(v, r) : tgt(v, r));
       const frac = (v, r) => (den(v, r) > 0 ? (have(v, r) + recv.get(v)[r] - out.get(v)[r]) / den(v, r) : Infinity);
       // dávka z a do b: všechny suroviny, které a může dát, zvednout na společnou úroveň T
-      const bundle = (a, b, cap) => {
+      const bundle = (a, b, cap, capLevel) => {
         const sa = sur.get(a), db = def.get(b);
         const cur = {}, ceil = {}, give = [];
         let limit = 1;   // nad cíl nikdy
+        if (capLevel != null) limit = Math.min(limit, capLevel);   // upřednostněné se plní postupně od nejprázdnější (strop pro tohle kolo)
         for (const r of RES) {
           if (!(den(b, r) > 0)) continue;
           cur[r] = frac(b, r);
@@ -601,7 +606,40 @@
         for (const r of give) send[r] = Math.floor(Math.max(0, (Math.min(L, ceil[r]) - cur[r]) * den(b, r)) / 100 + 1e-9) * 100;
         return send;
       };
-      // kola: v každém dostane každá vesnice krok od nejbližších, dokud je co posílat
+      // 1. FÁZE – UPŘEDNOSTNĚNÉ VESNICE OD NEJPRÁZDNĚJŠÍ: v každém kole se zvedají jen ty nejprázdnější (o kousek nad tu úplně
+      // nejprázdnější), takže se suroviny rozdělí mezi všechny upřednostněné rovnoměrně a rekrut se rozjede všude –
+      // ne že obchodníci naplní nejbližší vesnici celou a na vzdálenější nezbude. Ostatní vesnice přijdou na řadu potom.
+      if (plan.prio.size) {
+        const PSTEP = ABS ? 0.02 : 0.05;
+        const pairsP = pairs.filter(p => plan.prio.has(p.b.id));
+        const lvlOf = (v) => { let m = Infinity; for (const r of RES) if (den(v, r) > 0 && def.get(v)[r] >= 100) m = Math.min(m, frac(v, r)); return m; };
+        const stuck = new Set();
+        for (let round = 0; round < 3000; round++) {
+          const open = vs.filter(v => plan.prio.has(v.id) && !stuck.has(v) && lvlOf(v) < Infinity);
+          if (!open.length) break;
+          const lv = new Map(open.map(v => [v, lvlOf(v)]));
+          const capP = Math.min(...lv.values()) + PSTEP;
+          const got = new Map();
+          let moved = 0;
+          // napřed nejprázdnější vesnice, k ní od nejbližších
+          const order = pairsP.filter(p => lv.has(p.b) && lv.get(p.b) < capP).sort((x, y) => (lv.get(x.b) - lv.get(y.b)) || x.d - y.d);
+          for (const { a, b, d } of order) {
+            const cap = capFor(a, b);
+            if (cap < 100) continue;
+            const send = bundle(a, b, cap, capP);
+            if (!send) continue;
+            const sum = send.wood + send.stone + send.iron;
+            if (sum < 100) continue;
+            const m = addShip(a, b, d, send);
+            moved += m; got.set(b, (got.get(b) || 0) + m);
+          }
+          // vesnice pod stropem, která v tomhle kole nic nedostala, už nedostane (není odkud / drží ji pravidlo mezi surovinami)
+          let newStuck = 0;
+          for (const [v, l] of lv) if (l < capP && !(got.get(v) >= 100)) { stuck.add(v); newStuck++; }
+          if (moved < 100 && !newStuck) break;
+        }
+      }
+      // (2. fáze) kola: v každém dostane každá vesnice krok od nejbližších, dokud je co posílat
       for (let round = 0; round < 80; round++) {
         let moved = 0;
         for (const { a, b, d } of pairs) {
