@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Suroviny do malých vesnic
 // @namespace    kenji.dk
-// @version      1.1
+// @version      1.2
 // @description  Pošle suroviny z velkých vesnic do malých (pod 3 000 bodů), aby se rychle vystavěly. Naplní jim sklad na zvolené %, bere z nejbližších vesnic, hlídá obchodníky, rezervu ve velkých vesnicích a suroviny, které už jsou na cestě. Každé kliknutí = jedna zásilka. Funguje i v prohlížeči na telefonu.
 // @match        https://*.divokekmeny.cz/game.php*
 // @grant        none
@@ -22,7 +22,7 @@
   if (window.__dkVystavba && window.__dkVystavba.open) { window.__dkVystavba.open(); return; }
 
   // ================= NASTAVENÍ =================
-  const VERSION = '1.1';
+  const VERSION = '1.2';
   const LS_KEY = 'dkVystavba_' + gd.world;
   const WAY_KEY = 'dkVystavba_way_' + gd.world;      // zásilky poslané skriptem, které jsou ještě na cestě
   const SPEED_KEY = 'dkVystavba_speed_' + gd.world;
@@ -36,6 +36,8 @@
     order: 'small',   // small = nejmenší vesnice první · near = nejbližší zásilky první
     off: [],          // malé vesnice, které nic nedostanou (id)
     srcOff: [],       // velké vesnice, které neposílají (id)
+    srcGroups: [],    // zaškrtnuté skupiny ze hry (odkud se posílá)
+    srcGroupsMode: 'only',   // only = posílají jen zaškrtnuté skupiny · except = zaškrtnuté neposílají
   };
   const RES = ['wood', 'stone', 'iron'];
   const RES_NAME = { wood: 'Dřevo', stone: 'Hlína', iron: 'Železo' };
@@ -61,6 +63,176 @@
   const cfg = Object.assign({}, DEFAULTS, loadJSON(LS_KEY, {}));
   for (const k of ['off', 'srcOff']) if (!Array.isArray(cfg[k])) cfg[k] = [];
   const saveCfg = () => saveJSON(LS_KEY, cfg);
+
+  // ================= SKUPINY: ODKUD SE POSÍLÁ =================
+  // Zaškrtnuté skupiny ze hry určují, které vesnice smějí POSÍLAT (přijímat můžou dál všechny).
+  //   „jen ony posílají“ = posílají jen vesnice zaškrtnutých skupin
+  //   „ony neposílají“   = posílají všechny kromě zaškrtnutých (třeba OFF po akci)
+  // Nic zaškrtnuto = posílají všechny. Když se vesnice zaškrtnuté skupiny nepodaří zjistit, neposílá se nic.
+  const srcGroups = (() => {
+    let list = [], note = '', vils = [], loading = 0, lastEl = null, lastCb = null;
+    const sets = new Map();   // id skupiny → Set id vesnic | null (nepodařilo se načíst)
+    const sel = () => (Array.isArray(cfg.srcGroups) ? cfg.srcGroups : []).map(Number).filter(id => id > 0);
+    const mode = () => (cfg.srcGroupsMode === 'except' ? 'except' : 'only');
+    const nameOf = (id) => (list.find(g => g.id === id) || {}).name || ('skupina ' + id);
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+    const call = (method, screen, params, data) => new Promise((resolve, reject) => {
+      try {
+        const TW = window.TribalWars;
+        if (method === 'get' && TW && typeof TW.get === 'function') TW.get(screen, params, resolve, (e) => reject(new Error((e && e.message) || 'chyba')));
+        else if (method === 'post' && TW && typeof TW.post === 'function') TW.post(screen, params, data, resolve, (e) => reject(new Error((e && e.message) || 'chyba')));
+        else reject(new Error('hra tuhle funkci nenabízí'));
+      } catch (e) { reject(e); }
+      setTimeout(() => reject(new Error('bez odpovědi')), 15000);
+    });
+    const page = async (params) => {
+      const u = new URL('/game.php', location.origin);
+      u.searchParams.set('village', gd.village.id);
+      const t = new URLSearchParams(location.search).get('t');   // zástup
+      if (t) u.searchParams.set('t', t);
+      for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+      const r = await fetch(u.toString(), { credentials: 'include' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      if (doc.querySelector('#bot_check, .bot-protection-row, #botprotection_quest, #popup_box_bot_protection')) throw new Error('ochrana proti botům');
+      return doc;
+    };
+    const clean = (s) => String(s || '').replace(/\s+/g, ' ').replace(/^[\s\[>]+|[\s\]<]+$/g, '').trim();
+    const selectedIn = (doc) => { const s = doc.querySelector('strong.group-menu-item[data-group-id], strong[data-group-id]'); return s ? +s.getAttribute('data-group-id') || 0 : -1; };   // -1 = stránka to neukazuje
+
+    // seznam skupin: dotazem hry, záložně z odkazů na stránce
+    async function loadList() {
+      let out = [];
+      try {
+        const r = await call('get', 'groups', { mode: 'overview', ajax: 'load_group_menu' });
+        const res = (r && (r.result || (r.response && r.response.result))) || [];
+        out = res.filter(g => g && g.type !== 'separator' && +g.group_id > 0).map(g => ({ id: +g.group_id, name: clean(g.name) }));
+      } catch (e) { /* záloha níž */ }
+      if (!out.length) {
+        const seen = new Set();
+        for (const el of document.querySelectorAll('.group-menu-item[data-group-id], a.group-menu-item[href*="group="]')) {
+          const id = +(el.getAttribute('data-group-id') || (/[?&]group=(\d+)/.exec(el.getAttribute('href') || '') || [])[1] || 0);
+          const name = clean(el.textContent);
+          if (!(id > 0) || seen.has(id) || !name) continue;
+          seen.add(id); out.push({ id, name });
+        }
+      }
+      list = out;
+      note = out.length ? '' : 'skupiny se nepodařilo načíst (jsou jen s prémiovým účtem)';
+    }
+    // vesnice jedné skupiny; null = nepodařilo se zjistit
+    async function loadSet(id, st) {
+      const known = new Set(vils.map(v => v.id));
+      const byXY = new Map(vils.filter(v => v.x != null).map(v => [v.x + '|' + v.y, v.id]));
+      // 1) dotaz hry
+      try {
+        const r = await call('post', 'groups', { ajax: 'load_villages_from_group' }, { group_id: id });
+        const html = (r && (r.html || (r.response && r.response.html))) || '';
+        if (html) {
+          const ids = new Set();
+          const doc = new DOMParser().parseFromString('<div>' + html + '</div>', 'text/html');
+          for (const el of doc.querySelectorAll('a[href*="village="], [data-village-id]')) {
+            const vid = +(el.getAttribute('data-village-id') || (/[?&]village=(\d+)/.exec(el.getAttribute('href') || '') || [])[1] || 0);
+            if (vid > 0 && known.has(vid)) ids.add(vid);
+          }
+          for (const m of doc.body.textContent.matchAll(/(\d{1,3})\|(\d{1,3})/g)) { const vid = byXY.get(+m[1] + '|' + +m[2]); if (vid) ids.add(vid); }
+          return ids;
+        }
+      } catch (e) { /* záloha níž */ }
+      // 2) záloha: přehled produkce přepnutý na tu skupinu (přepne ve hře vybranou skupinu → pak se vrací zpět).
+      //    Výsledek beru, jen když stránka skupinu potvrdí, nebo ukáže míň vesnic než všechny.
+      try {
+        if (st.orig == null) {   // jakou skupinu má hra vybranou teď (ať ji jde vrátit)
+          let o = -1;
+          try { o = selectedIn(await page({ screen: 'overview_villages', mode: 'prod', page: -1 })); } catch (e) { /* nic */ }
+          if (o < 0) o = selectedIn(document);
+          st.orig = o >= 0 ? o : (+gd.group_id || 0);
+        }
+        st.touched = true;
+        const doc = await page({ screen: 'overview_villages', mode: 'prod', group: id, page: -1 });
+        const ids = new Set();
+        for (const el of doc.querySelectorAll('.quickedit-vn[data-id], #production_table [data-id], #production_table a[href*="village="]')) {
+          const vid = +(el.getAttribute('data-id') || (/[?&]village=(\d+)/.exec(el.getAttribute('href') || '') || [])[1] || 0);
+          if (vid > 0 && known.has(vid)) ids.add(vid);
+        }
+        if (selectedIn(doc) === id || (ids.size && ids.size < known.size)) return ids;
+      } catch (e) { /* nic */ }
+      return null;
+    }
+    // dotáhne vesnice zaškrtnutých skupin, které ještě nejsou načtené
+    async function ensure(onProgress) {
+      const want = sel().filter(id => !sets.get(id));
+      if (!want.length) return;
+      const st = { touched: false, orig: null };
+      loading++;
+      try {
+        for (const id of want) {
+          onProgress && onProgress('Načítám vesnice skupiny „' + nameOf(id) + '“…');
+          sets.set(id, await loadSet(id, st));
+          await wait(250);
+        }
+      } finally {
+        loading--;
+        if (st.touched) { try { await page({ screen: 'overview_villages', mode: 'prod', group: st.orig || 0, page: -1 }); } catch (e) { /* nic */ } }
+      }
+    }
+    // volat po načtení vesnic
+    async function load(villageList, onProgress) {
+      vils = villageList || [];
+      sets.clear();
+      try { await loadList(); } catch (e) { list = []; note = 'skupiny se nepodařilo načíst'; }
+      if (list.length) {   // skupiny, které už ve hře nejsou, zahodit
+        const keep = sel().filter(id => list.some(g => g.id === id));
+        if (keep.length !== sel().length) { cfg.srcGroups = keep; saveCfg(); }
+      }
+      try { await ensure(onProgress); } catch (e) { /* stav ukáže řádek skupin */ }
+    }
+    // smí vesnice posílat?
+    function allowed(id) {
+      const s = sel();
+      if (!s.length) return true;
+      if (s.some(g => !sets.get(g))) return false;   // skupina se (ještě) nenačetla → radši neposílat nic
+      const inAny = s.some(g => sets.get(g).has(+id));
+      return mode() === 'only' ? inAny : !inAny;
+    }
+    const blocked = (id) => sel().length > 0 && !allowed(id);
+    async function changed() {
+      if (lastCb) lastCb();
+      try { await ensure(); } catch (e) { /* nic */ }
+      if (lastCb) lastCb();
+    }
+    // řádek se zaškrtávátky; onChange = přepočet a překreslení
+    function render(el, onChange) {
+      lastEl = el; lastCb = onChange;
+      if (!el) return;
+      if (!vils.length) { el.innerHTML = ''; return; }
+      if (!list.length) { el.innerHTML = `<span class="o">Skupiny: ${esc(note || 'žádné nemáš')}</span>`; return; }
+      const on = new Set(sel());
+      const bad = [...on].filter(id => sets.has(id) && !sets.get(id));
+      const n = vils.filter(v => allowed(v.id)).length;
+      el.innerHTML = '<b title="Skupiny ze hry: určují, ze kterých vesnic se smí posílat. Přijímat můžou dál všechny vesnice. Víc zaškrtnutých skupin se sečte.">Posílat ze skupin:</b> ' +
+        `<label style="white-space:nowrap"><input type="checkbox" data-sgall${on.size ? '' : ' checked'}> všechny vesnice</label> ` +
+        list.map(g => {
+          const st = sets.get(g.id);
+          return `<label style="white-space:nowrap"><input type="checkbox" data-sgid="${g.id}"${on.has(g.id) ? ' checked' : ''}> ${esc(g.name)}` + (on.has(g.id) && st ? ` <span class="o">(${st.size})</span>` : '') + '</label>';
+        }).join(' ') +
+        ' <label style="white-space:nowrap" title="Co znamená zaškrtnutá skupina: buď posílají jen její vesnice, nebo naopak její vesnice neposílají (třeba OFF, kde chceš suroviny nechat na rekrut).">zaškrtnuté: <select data-sgmode><option value="only">jen ony posílají</option><option value="except">ony neposílají</option></select></label>' +
+        (!on.size ? '' : loading ? ' <span class="o">načítám vesnice skupiny…</span>'
+          : bad.length ? ` <b style="color:#8b0000">⛔ Vesnice skupiny ${bad.map(id => '„' + esc(nameOf(id)) + '“').join(', ')} se nepodařilo načíst – dokud to tak je, neposílá se nic. Zkus načíst znovu, nebo ji odškrtni.</b>`
+          : [...on].some(id => !sets.has(id)) ? ' <span class="o">načítám vesnice skupiny…</span>'
+          : ` <span class="o">→ posílat smí ${n} z ${vils.length} vesnic</span>`);
+      const gm = el.querySelector('[data-sgmode]');
+      gm.value = mode();
+      gm.onchange = () => { cfg.srcGroupsMode = gm.value === 'except' ? 'except' : 'only'; saveCfg(); if (lastCb) lastCb(); };
+      const all = el.querySelector('[data-sgall]');
+      all.onchange = () => { if (!sel().length) { all.checked = true; return; } cfg.srcGroups = []; saveCfg(); changed(); };
+      el.querySelectorAll('[data-sgid]').forEach(cb => {
+        cb.onchange = () => { const s = new Set(sel()); if (cb.checked) s.add(+cb.dataset.sgid); else s.delete(+cb.dataset.sgid); cfg.srcGroups = [...s]; saveCfg(); changed(); };
+      });
+    }
+    return { load, allowed, blocked, render, get active() { return sel().length > 0; }, _sets: sets };
+  })();
+
 
   function gameMsg(text, isError) {
     try { if (window.UI) { isError ? window.UI.ErrorMessage(text, 4000) : window.UI.SuccessMessage(text, 2500); return; } } catch (e) { /* nic */ }
@@ -278,7 +450,7 @@
     const small = known.filter(v => v.points < cfg.limit);
     const targets = small.filter(v => !off.has(v.id));
     const big = known.filter(v => v.points >= cfg.srcMin && v.points >= cfg.limit);
-    const sources = big.filter(v => !srcOff.has(v.id));
+    const sources = big.filter(v => !srcOff.has(v.id) && srcGroups.allowed(v.id));
     const inc = incomingMap();
     const need = new Map(), avail = new Map(), capLeft = new Map();
     for (const t of targets) {
@@ -444,6 +616,7 @@
           <button type="button" class="btn" data-load>🔄 Načíst vesnice</button>
           <button type="button" class="btn" data-forget title="Zapomene zásilky, které skript počítá jako „na cestě“">🗑 Zapomenout „na cestě“</button>
         </div>
+<div data-sgrow style="display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;margin-bottom:8px"></div>
         <div class="sum" data-sum>Klikni na „Načíst vesnice“.</div>
         <details data-tbox open><summary>🏠 Malé vesnice (<span data-tcnt>0</span>) – zaškrtni, které mají dostat suroviny</summary>
           <div class="row2" style="margin-top:4px"><button type="button" class="btn" data-tall>✔ všechny</button><button type="button" class="btn" data-tnone>✖ žádná</button></div>
@@ -497,6 +670,7 @@
     ui.q('[data-load]').disabled = true;
     try {
       await loadVillages(setStatus);
+      await srcGroups.load(villages, setStatus);
       setStatus(`Načteno ${villages.length} vesnic.`);
       replan();
     } catch (e) {
@@ -520,6 +694,7 @@
 
   function render() {
     if (!ui) return;
+    srcGroups.render(ui.q('[data-sgrow]'), replan);
     const sumEl = ui.q('[data-sum]');
     const tlist = ui.q('[data-tlist]'), vlist = ui.q('[data-vlist]'), slist = ui.q('[data-slist]');
     if (!villages.length) { sumEl.textContent = 'Klikni na „Načíst vesnice“.'; tlist.innerHTML = ''; vlist.innerHTML = ''; slist.innerHTML = ''; updateButtons(); return; }
@@ -540,6 +715,7 @@
           : (plan.ships.length ? '✅ Všechno odesláno.' : (leftSum >= 100 ? '⚠️ Není odkud poslat – velké vesnice nemají suroviny nad rezervu nebo volné obchodníky.' : '✅ Malé vesnice mají dost – není co posílat.'))) +
         (leftSum >= 100 && plan.ships.length ? `<div class="o">Ještě by chybělo: ${RES.filter(r => plan.left[r] >= 100).map(r => `${RES_NAME[r]} ${fmt(plan.left[r])}`).join(' · ')} – velké vesnice víc nemají (rezerva ${fmt(cfg.reserve)}) nebo nemají volné obchodníky.</div>` : '') +
         (incN ? `<div class="o">🚚 Na cestě z dřívějška: ${fmt(incN)} surovin – počítá se s nimi, nepošle se dvakrát.</div>` : '') +
+        (srcGroups.active ? `<div class="o">Podle zaškrtnutých skupin smí posílat ${plan.sources.length} z ${plan.big.filter(v => !srcOff.has(v.id)).length} velkých vesnic.</div>` : '') +
         (plan.unknown ? `<div class="o warn">U ${plan.unknown} vesnic chybí body nebo sklad – vynechány.</div>` : '') +
         (pointsFromMap ? `<div class="o">Body vesnic jsou z mapy světa (obnovují se asi po hodině).</div>` : '') +
         `<div class="o">Nikdy se nepošle víc, než se vejde do skladu. Suroviny poslané ručně mimo skript nevidí – po doručení klikni znovu na „Načíst“.</div>`;
@@ -565,12 +741,13 @@
       plan.big.slice().sort((a, b) => a.name.localeCompare(b.name, 'cs')).map(v => {
         const inn = !srcOff.has(v.id);
         const g = plan.gives.get(v);
-        return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-sid="${v.id}"${inn ? ' checked' : ''}></td>
+        const grp = inn && srcGroups.blocked(v.id);   // vesnice není ve skupinách, ze kterých se posílá
+        return `<tr class="${inn && !grp ? '' : 'off'}"><td><input type="checkbox" data-sid="${v.id}"${inn ? ' checked' : ''}></td>
           <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span></td>
           <td class="n" data-l="Body">${fmt(v.points)}</td>
           ${RES.map(r => `<td class="n" data-l="${RES_NAME[r]}">${fmt(v[r])}</td>`).join('')}
           <td class="n" data-l="Obchodníci">${v.merchants ?? '?'}${v.merchantsAll ? '/' + v.merchantsAll : ''}</td>
-          <td data-l="Pošle">${g ? resHtml(g) : '–'}</td></tr>`;
+          <td data-l="Pošle">${g ? resHtml(g) : grp ? 'mimo skupiny, ze kterých se posílá' : '–'}</td></tr>`;
       }).join('')}</tbody></table>` : '<div class="o">Žádná vesnice nad limit bodů.</div>';
     vlist.querySelectorAll('[data-sid]').forEach(cb => {
       cb.onchange = () => { const s = new Set(cfg.srcOff.map(Number)); if (cb.checked) s.delete(+cb.dataset.sid); else s.add(+cb.dataset.sid); cfg.srcOff = [...s]; saveCfg(); replan(); };
