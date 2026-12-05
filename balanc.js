@@ -26,6 +26,9 @@
     smallRule: 'keep',// co s malými vesnicemi: keep = doplňovat + pryč posílat jen to, co mají nad smallKeep % skladu; recv = jen doplňovat; skip = úplně vynechat
     smallKeep: 70,    // (keep) malá vesnice nikdy neklesne pod tolik % skladu
     smallSendPts: 1000, // (keep) pryč posílá až malá vesnice od tolika bodů; menší se jen doplňují
+    prioGroups: [],   // skupiny vesnic (id ze hry), které se plní výš než ostatní – např. OFF po akci
+    prioBonus: 30,    // upřednostněné vesnice mají cíl o tolik % skladu výš než ostatní
+    prioMax: 95,      // … ale nejvýš tolik % skladu
     vopen: true,      // tabulka vesnic (teď → po balancu) rozbalená
     vsort: 'name',    // řazení tabulky vesnic: name = podle názvu, dev = nejdál od cíle první
   };
@@ -48,7 +51,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.7';
+  const VERSION = '1.8';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -331,7 +334,7 @@
   async function loadVillages(onProgress) {
     onProgress && onProgress('Načítám přehled produkce…');
     let list = null;
-    try { const { doc } = await fetchHtml({ screen: 'overview_villages', mode: 'prod', page: -1 }); list = parseProduction(doc); }
+    try { const { doc } = await fetchHtml({ screen: 'overview_villages', mode: 'prod', page: -1 }); lastProdDoc = doc; list = parseProduction(doc); }
     catch (e) { if (/botům/.test(e.message)) throw e; }
     // kontrola proti datům hry u aktuální vesnice – jiný formát přehledu (aplikace) se tím pozná
     const cur = list && list.find(v => v.id === +gd.village.id);
@@ -346,12 +349,101 @@
       catch (e) { /* bez bodů se malé vesnice nevynechají */ }
     }
     loadedAt = Date.now();
+    try { await loadPrioGroups(onProgress); } catch (e) { groupsNote = 'Skupiny se nepodařilo načíst.'; }
     await loadIncoming(onProgress);
     loadWorldSpeed();   // jen pro odhad příjezdu vlastních zásilek, nečeká se na něj
     return villages;
   }
 
   // ================= VÝPOČET BALANCU =================
+  // ================= SKUPINY VESNIC (upřednostnění) =================
+  // Zaškrtnuté skupiny (ze hry, prémiový účet) se plní výš než ostatní vesnice – např. off vesnice po akci, ať se rozjede rekrut.
+  let groups = [];                 // [{ id, name }] skupiny hráče
+  const groupVils = new Map();     // id skupiny -> Set(id vesnic); chybí = ještě nenačteno, null = nepodařilo se načíst
+  let groupsNote = '';             // když skupiny nejdou načíst
+  let lastProdDoc = null;          // naposledy načtený přehled produkce (záloha pro seznam skupin)
+  let groupTouched = false;        // záložní načtení přepnulo ve hře vybranou skupinu → po načtení ji vrátit
+
+  const twCall = (method, screen, params, data) => new Promise((resolve, reject) => {
+    try {
+      const TW = window.TribalWars;
+      if (method === 'get' && TW && typeof TW.get === 'function') TW.get(screen, params, resolve, (e) => reject(new Error((e && e.message) || 'chyba')));
+      else if (method === 'post' && TW && typeof TW.post === 'function') TW.post(screen, params, data, resolve, (e) => reject(new Error((e && e.message) || 'chyba')));
+      else reject(new Error('hra tuhle funkci nenabízí'));
+    } catch (e) { reject(e); }
+    setTimeout(() => reject(new Error('bez odpovědi')), 15000);
+  });
+  const cleanGroupName = (s) => String(s || '').replace(/\s+/g, ' ').replace(/^[\s\[>]+|[\s\]<]+$/g, '').trim();
+
+  // seznam skupin: napřed dotazem hry, záložně z odkazů v přehledu produkce
+  async function loadGroups() {
+    let list = [];
+    try {
+      const r = await twCall('get', 'groups', { mode: 'overview', ajax: 'load_group_menu' });
+      const res = (r && (r.result || (r.response && r.response.result))) || [];
+      list = res.filter(g => g && g.type !== 'separator' && +g.group_id > 0).map(g => ({ id: +g.group_id, name: cleanGroupName(g.name) }));
+    } catch (e) { /* zkusí se záloha */ }
+    if (!list.length && lastProdDoc) {
+      const seen = new Set();
+      for (const el of lastProdDoc.querySelectorAll('[data-group-id], a[href*="group="]')) {
+        const id = +(el.getAttribute('data-group-id') || (/[?&]group=(\d+)/.exec(el.getAttribute('href') || '') || [])[1] || 0);
+        const name = cleanGroupName(el.textContent);
+        if (!(id > 0) || seen.has(id) || !name) continue;
+        seen.add(id); list.push({ id, name });
+      }
+    }
+    groups = list;
+    groupsNote = list.length ? '' : 'Skupiny se nepodařilo načíst (jsou jen s prémiovým účtem).';
+    return list;
+  }
+
+  // vesnice jedné skupiny: napřed dotazem hry, záložně přehledem produkce pro tu skupinu
+  async function loadGroupVillages(id) {
+    const ids = new Set();
+    const byXY = new Map(villages.map(v => [v.x + '|' + v.y, v.id]));
+    try {
+      const r = await twCall('post', 'groups', { ajax: 'load_villages_from_group' }, { group_id: id });
+      const html = (r && (r.html || (r.response && r.response.html))) || '';
+      const doc = new DOMParser().parseFromString('<div>' + html + '</div>', 'text/html');
+      for (const a of doc.querySelectorAll('a[href*="village="], [data-village-id]')) {
+        const vid = +(a.getAttribute('data-village-id') || (/[?&]village=(\d+)/.exec(a.getAttribute('href') || '') || [])[1] || 0);
+        if (vid > 0) ids.add(vid);
+      }
+      for (const m of doc.body.textContent.matchAll(/(\d{1,3})\|(\d{1,3})/g)) { const vid = byXY.get(+m[1] + '|' + +m[2]); if (vid) ids.add(vid); }
+      if (html) { groupVils.set(id, ids); return ids; }
+    } catch (e) { /* zkusí se záloha */ }
+    try {
+      const { doc } = await fetchHtml({ screen: 'overview_villages', mode: 'prod', group: id, page: -1 });
+      groupTouched = true;
+      for (const v of parseProduction(doc) || []) ids.add(v.id);
+      groupVils.set(id, ids);
+      return ids;
+    } catch (e) { groupVils.set(id, null); return null; }
+  }
+
+  // načte skupiny a vesnice těch zaškrtnutých; po záložním načtení vrátí ve hře původně vybranou skupinu
+  async function loadPrioGroups(onProgress) {
+    groupVils.clear();
+    onProgress && onProgress('Načítám skupiny vesnic…');
+    await loadGroups();
+    const want = (cfg.prioGroups || []).map(Number).filter(id => groups.some(g => g.id === id));
+    for (const id of want) { onProgress && onProgress('Načítám vesnice skupiny…'); await loadGroupVillages(id); await sleep(REQ_DELAY_MS); }
+    await restoreGroup();
+  }
+  async function restoreGroup() {
+    if (!groupTouched) return;
+    groupTouched = false;
+    let sel = 0;
+    try { const s = lastProdDoc && lastProdDoc.querySelector('strong[data-group-id], strong.group-menu-item'); if (s) sel = +(s.getAttribute('data-group-id') || 0) || 0; } catch (e) { /* 0 = všechny */ }
+    try { await fetchHtml({ screen: 'overview_villages', mode: 'prod', group: sel, page: -1 }); } catch (e) { /* nic */ }
+  }
+  // id vesnic ve všech zaškrtnutých (a načtených) skupinách
+  function prioSet() {
+    const out = new Set();
+    for (const id of (cfg.prioGroups || []).map(Number)) { const s = groupVils.get(id); if (s) for (const v of s) out.add(v); }
+    return out;
+  }
+
   // Všude se počítá se stavem „ve vesnici + na cestě do ní“.
   // Pro každou surovinu: cílové zaplnění f = součet surovin / součet skladů (zúčastněných vesnic).
   // Cíl vesnice = f × její sklad. Nad cílem = přebytek, pod cílem = nedostatek.
@@ -359,18 +451,34 @@
   function computePlan() {
     const off = new Set(cfg.off.map(Number));
     const vs = villages.filter(v => !off.has(v.id) && !smallSkip(v) && v.storage > 0);
-    const plan = { vs, f: {}, ships: [], after: new Map() };
+    const plan = { vs, f: {}, fp: {}, ships: [], after: new Map(), prio: new Set(), tf: (v, r) => (plan.prio.has(v.id) ? plan.fp[r] : plan.f[r]) || 0 };
     if (vs.length < 2) return plan;
 
     const sumS = vs.reduce((a, v) => a + v.storage, 0);
     const sur = new Map(), def = new Map();
     const have = (v, r) => (v[r] || 0) + ((v.inc && v.inc[r]) || 0);   // ve vesnici + na cestě do ní
-    for (const r of RES) plan.f[r] = Math.min(1, vs.reduce((a, v) => a + have(v, r), 0) / sumS);
+    // UPŘEDNOSTNĚNÉ SKUPINY: jejich vesnice mají cíl o „prioBonus“ % skladu výš než ostatní (nejvýš „prioMax“ %).
+    // Součet surovin se nemění – o co víc jde do upřednostněných, o to míň zbude na ostatní.
+    const pset = prioSet();
+    for (const v of vs) if (pset.has(v.id)) plan.prio.add(v.id);
+    const sumP = vs.reduce((a, v) => a + (plan.prio.has(v.id) ? v.storage : 0), 0), sumO = sumS - sumP;
+    const B = sumP > 0 && sumO > 0 ? Math.max(0, cfg.prioBonus) / 100 : 0, M = Math.min(1, Math.max(0.1, cfg.prioMax / 100));
+    if (!B) plan.prio.clear();
+    for (const r of RES) {
+      const T = vs.reduce((a, v) => a + have(v, r), 0);
+      const uni = Math.min(1, T / sumS);
+      if (!B) { plan.f[r] = plan.fp[r] = uni; continue; }
+      let fo = (T - sumP * B) / sumS, fpv;
+      if (fo < 0) { fo = 0; fpv = Math.min(M, T / sumP); }                                   // nestačí ani na rozdíl → všechno jde do upřednostněných
+      else { fpv = fo + B; if (fpv > M) { fpv = M; fo = Math.min(1, (T - sumP * M) / sumO); } }   // strop upřednostněných → zbytek ostatním
+      if (fo >= fpv) fo = fpv = uni;                                                           // surovin je tolik, že by ostatní byly výš → všem stejně
+      plan.f[r] = Math.max(0, fo); plan.fp[r] = fpv;
+    }
     for (const v of vs) {
       const s = {}, d = {};
       const tol = v.storage * cfg.tolerance / 100;
       for (const r of RES) {
-        const target = plan.f[r] * v.storage;
+        const target = plan.tf(v, r) * v.storage;
         const diff = have(v, r) - target;
         // Poslat jde jen to, co ve vesnici opravdu leží – a jen to, co leží NAD cílem.
         // Co sem teprve jede, se dál neposílá (dřív se kvůli zásilce na cestě odvezla i zásoba, která ve vesnici ležela).
@@ -412,7 +520,8 @@
       if (!RES.some(r => sur.get(a)[r] > 0) || !merLeft.get(a)) continue;
       for (const b of vs) if (a !== b && RES.some(r => sur.get(a)[r] > 0 && def.get(b)[r] > 0)) pairs.push({ a, b, d: dist(a, b) });
     }
-    pairs.sort((x, y) => x.d - y.d);
+    // zásilky do upřednostněných vesnic mají přednost (když obchodníci nestačí na všechno), jinak od nejbližších
+    pairs.sort((x, y) => ((plan.prio.has(y.b.id) ? 1 : 0) - (plan.prio.has(x.b.id) ? 1 : 0)) || x.d - y.d);
 
     if (cfg.mixMode === 'off') {
       // každá surovina zvlášť
@@ -442,7 +551,7 @@
       // Suroviny se přidávají po krocích (víc kol), aby se vesnice zvedala rovnoměrně, i když je vozí různé vesnice.
       const ABS = cfg.mixMode === 'abs';
       const STEP = ABS ? 0.01 : 0.05;   // krok: 1 % skladu / 5 % cíle
-      const tgt = (v, r) => plan.f[r] * v.storage;
+      const tgt = (v, r) => plan.tf(v, r) * v.storage;
       const den = (v, r) => (ABS ? v.storage : tgt(v, r));
       const frac = (v, r) => (den(v, r) > 0 ? (have(v, r) + recv.get(v)[r] - out.get(v)[r]) / den(v, r) : Infinity);
       // dávka z a do b: všechny suroviny, které a může dát, zvednout na společnou úroveň T
@@ -553,7 +662,7 @@
 
   // ================= ODESLÁNÍ =================
   const sent = new Map();   // key "odkud>kam" -> 'ok' | 'err:…'
-  let plan = { vs: [], f: {}, ships: [], after: new Map() };
+  let plan = { vs: [], f: {}, fp: {}, ships: [], after: new Map(), prio: new Set(), tf: () => 0 };
 
   function sendShip(s) {
     return new Promise((resolve) => {
@@ -714,6 +823,7 @@
         <div class="row2">
           <button type="button" class="btn" data-load>🔄 Načíst vesnice</button>
         </div>
+        <div class="row2" data-grow></div>
         <div class="sum" data-sum>Klikni na „Načíst vesnice“.</div>
         <details data-vbox${cfg.vopen !== false ? ' open' : ''}><summary data-vsum>Vesnice v balancu (zaškrtni, které se účastní)</summary>
           <div class="row2" style="margin-top:4px"><button type="button" class="btn" data-all>✔ všechny</button><button type="button" class="btn" data-none>✖ žádná</button>
@@ -785,6 +895,42 @@
     }
   }
 
+  // řádek „⭐ Upřednostnit skupiny“: zaškrtávátko pro každou skupinu ze hry + o kolik % skladu výš se plní
+  function renderGroups() {
+    if (!ui) return;
+    const el = ui.q('[data-grow]');
+    if (!villages.length) { el.innerHTML = ''; return; }
+    if (!groups.length) { el.innerHTML = `<span class="o">⭐ Upřednostnění skupin: ${esc(groupsNote || 'žádné skupiny')}</span>`; return; }
+    const on = new Set((cfg.prioGroups || []).map(Number));
+    const mine = new Set(villages.map(v => v.id));
+    el.innerHTML = `<b title="Vesnice ze zaškrtnutých skupin se plní výš než ostatní – např. off vesnice po akci, ať se rozjede rekrut. Suroviny na to jdou z ostatních vesnic.">⭐ Upřednostnit skupiny:</b> ` +
+      groups.map(g => {
+        const s = groupVils.get(g.id);
+        const cnt = s ? [...s].filter(id => mine.has(id)).length : null;
+        return `<label style="white-space:nowrap"><input type="checkbox" data-gid="${g.id}"${on.has(g.id) ? ' checked' : ''}> ${esc(g.name)}` +
+          (on.has(g.id) ? (s === null ? ' <span class="warn">(vesnice se nepodařilo načíst)</span>' : cnt != null ? ` <span class="o">(${cnt})</span>` : '') : '') + '</label>';
+      }).join(' ') +
+      ` <label title="O kolik % skladu výš se plní upřednostněné vesnice než ostatní.">o <input type="number" data-pbonus min="0" max="100" step="5" style="width:50px" value="${cfg.prioBonus}"> % skladu víc</label>` +
+      ` <label title="Upřednostněné vesnice se neplní nad tolik % skladu.">nejvýš do <input type="number" data-pmax min="10" max="100" step="5" style="width:50px" value="${cfg.prioMax}"> %</label>`;
+    el.querySelectorAll('[data-gid]').forEach(cb => {
+      cb.onchange = async () => {
+        const id = +cb.dataset.gid;
+        const s = new Set((cfg.prioGroups || []).map(Number));
+        if (cb.checked) s.add(id); else s.delete(id);
+        cfg.prioGroups = [...s]; saveCfg();
+        if (cb.checked && !groupVils.get(id) && !busy && !sendingAll) {
+          busy = true; setStatus('Načítám vesnice skupiny…'); updateButtons();
+          try { await loadGroupVillages(id); await restoreGroup(); setStatus(''); } catch (e) { setStatus('⚠️ ' + e.message); }
+          busy = false;
+        }
+        replan();
+      };
+    });
+    const num = (sel, key, lo, hi) => { const i = el.querySelector(sel); i.onchange = () => { cfg[key] = Math.max(lo, Math.min(hi, Math.round(Number(i.value) || 0))); saveCfg(); replan(); }; };
+    num('[data-pbonus]', 'prioBonus', 0, 100);
+    num('[data-pmax]', 'prioMax', 10, 100);
+  }
+
   // přepočet plánu (po změně nastavení / výběru vesnic). Odeslané zásilky už jsou odečtené/přičtené v datech vesnic,
   // takže nový plán počítá jen se zbytkem.
   function replan() {
@@ -804,7 +950,7 @@
     const lvl = (r) => af[r] / v.storage;
     out.dev = 0;
     for (const r of RES) {
-      const d = lvl(r) - plan.f[r];
+      const d = lvl(r) - plan.tf(v, r);
       out.dev = Math.max(out.dev, Math.abs(d));
       if (d > tol) out.st[r] = 1; else if (-d > tol) out.st[r] = -1;
       if (out.st[r]) out.bad.push(r);
@@ -818,7 +964,7 @@
       const left = plan.merLeft ? plan.merLeft.get(v) || 0 : 0;
       const sentR = (r) => (plan.sent && plan.sent.get(v) ? plan.sent.get(v)[r] : 0);
       // to, co ve vesnici teď leží, po odeslání neklesne pod cíl → navíc je jen to, co sem teprve jede
-      const wayOnly = over.filter(r => v.inc && v.inc[r] > 0 && ((v[r] || 0) - sentR(r)) / v.storage <= plan.f[r] + tol);
+      const wayOnly = over.filter(r => v.inc && v.inc[r] > 0 && ((v[r] || 0) - sentR(r)) / v.storage <= plan.tf(v, r) + tol);
       if (recvOnly) notes.push(`▲ ${names}: malá vesnice (${fmt(v.points)} bodů) – jen se doplňuje, pryč se z ní neposílá`);
       else if (keep && over.every(r => ((v[r] || 0) - sentR(r)) / v.storage <= cfg.smallKeep / 100 + 0.025)) notes.push(`▲ ${names}: malá vesnice (${fmt(v.points)} bodů) – posílá jen to, co má nad ${cfg.smallKeep} % skladu`);
       else if (wayOnly.length === over.length) notes.push(`▲ ${names}: to navíc sem teprve jede – co je na cestě, se dál neposílá`);
@@ -849,6 +995,7 @@
 
   function render() {
     if (!ui) return;
+    renderGroups();
     const sumEl = ui.q('[data-sum]');
     const vlist = ui.q('[data-vlist]');
     const slist = ui.q('[data-slist]');
@@ -860,7 +1007,10 @@
     for (const s of todo) for (const r of RES) tot[r] += s.send[r];
     sumEl.innerHTML = plan.vs.length < 2
       ? '<b>Vyber aspoň 2 vesnice.</b>'
-      : `Cíl pro každou vesnici: ${RES.map(r => `${RES_NAME[r]} <b>${pct(plan.f[r], 1)} %</b>`).join(' · ')} skladu<br>` +
+      : (plan.prio.size
+        ? `⭐ Cíl upřednostněných (${plan.prio.size} ${plan.prio.size < 5 ? 'vesnice' : 'vesnic'}): ${RES.map(r => `${RES_NAME[r]} <b>${pct(plan.fp[r], 1)} %</b>`).join(' · ')} skladu<br>` +
+          `Cíl ostatních: ${RES.map(r => `${RES_NAME[r]} <b>${pct(plan.f[r], 1)} %</b>`).join(' · ')} skladu<br>`
+        : `Cíl pro každou vesnici: ${RES.map(r => `${RES_NAME[r]} <b>${pct(plan.f[r], 1)} %</b>`).join(' · ')} skladu<br>`) +
         (todo.length
           ? `Zbývá <b>${todo.length}</b> zásilek: ${RES.map(r => `${RES_NAME[r]} ${fmt(tot[r])}`).join(' · ')}`
           : (plan.ships.length ? '✅ Všechno odesláno.' : '✅ Vesnice jsou vyrovnané – není co posílat (nebo chybí volní obchodníci).')) +
@@ -889,12 +1039,12 @@
     vlist.innerHTML = `<div class="o" style="margin-bottom:4px"><b style="color:#1d6b1d">Zeleně</b> = po balancu a po dojetí všeho, co je na cestě, bude vesnice v cíli (±${cfg.tolerance} % skladu). ` +
       `<b style="color:#b35a00">Oranžově</b> ▲ = zůstane nad cílem, ▼ = pod cílem – proč, je v poznámce.</div>` +
       `<table><thead><tr><th></th><th>Vesnice</th><th>Sklad</th>${RES.map(r => `<th>${RES_NAME[r]} teď → potom` +
-        (plan.vs.length >= 2 ? ` <span style="font-weight:normal">(cíl ${pct(plan.f[r], 1)} %)</span>` : '') + '</th>').join('')}<th>Obch.</th><th>Poznámka</th></tr></thead><tbody>${
+        (plan.vs.length >= 2 ? ` <span style="font-weight:normal">(cíl ${plan.prio.size ? '⭐ ' + pct(plan.fp[r], 1) + ' % / ' : ''}${pct(plan.f[r], 1)} %)</span>` : '') + '</th>').join('')}<th>Obch.</th><th>Poznámka</th></tr></thead><tbody>${
       order.map(v => {
         const vi = info.get(v), inn = vi.inn;
         const af = plan.after.get(v);
         return `<tr class="${inn ? '' : 'off'}"><td><input type="checkbox" data-vid="${v.id}"${inn ? ' checked' : ''}${vi.small ? ' disabled title="Malá vesnice – vynechává se (limit bodů je v nastavení)"' : ''}></td>
-          <td data-l="Vesnice">${esc(v.name)} <span class="o">(${v.x}|${v.y})</span>${vi.recvOnly && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc do ní posílá, ale nic z ní nebere.">🏠 jen příjem</span>` : ''}${vi.keep && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc ji doplňuje a pryč z ní posílá jen to, co má nad ${cfg.smallKeep} % skladu.">🏠 drží ${cfg.smallKeep} %</span>` : ''}</td>
+          <td data-l="Vesnice">${plan.prio.has(v.id) && inn ? '<span title="Upřednostněná skupina – plní se výš než ostatní">⭐</span> ' : ''}${esc(v.name)} <span class="o">(${v.x}|${v.y})</span>${vi.recvOnly && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc do ní posílá, ale nic z ní nebere.">🏠 jen příjem</span>` : ''}${vi.keep && inn ? ` <span class="o" title="Malá vesnice (${fmt(v.points)} bodů, limit ${fmt(cfg.smallLimit)}): balanc ji doplňuje a pryč z ní posílá jen to, co má nad ${cfg.smallKeep} % skladu.">🏠 drží ${cfg.smallKeep} %</span>` : ''}</td>
           <td class="n" data-l="Sklad">${fmt(v.storage)}</td>
           ${RES.map(r => `<td data-l="${RES_NAME[r]}">${bar(pct(v[r], v.storage), r)}${pct(v[r], v.storage)} %` +
             (af && inn ? ` → <b class="${vi.st[r] ? 'bad' : 'good'}">${pct(af[r], v.storage)} %${vi.st[r] > 0 ? ' ▲' : vi.st[r] < 0 ? ' ▼' : ''}</b>` : '') +
