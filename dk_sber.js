@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Hromadný sběr
 // @namespace    http://tampermonkey.net/
-// @version      1.1
+// @version      1.2
 // @description  Hromadný sběr surovin: spočítá výpravy pro všechny vesnice (nebo jen pro vybranou skupinu) a pošle je na jedno kliknutí. Hlídá návrat výprav – až se vrátí, samo otevře okno, abys je poslal znovu. Funguje v Tampermonkey i z rychlé volby. Potřebuje prémiový účet (hromadný sběr).
 // @match        https://*.divokekmeny.cz/game.php*
 // @grant        none
@@ -23,7 +23,7 @@
   if (window.__dkSber && window.__dkSber.open) { if (!FROM_TM) window.__dkSber.open(); return; }
 
   // ================= NASTAVENÍ =================
-  const VERSION = '1.1';
+  const VERSION = '1.2';
   const LS_KEY = 'dkSber_' + gd.world;          // nastavení
   const ST_KEY = 'dkSber_stav_' + gd.world;     // kdy se vrátí výpravy (pro hlídání návratu)
   const UNITS_ALL = ['spear', 'sword', 'axe', 'archer', 'light', 'marcher', 'heavy', 'knight'];
@@ -233,7 +233,7 @@
 
   async function loadMassPages(gid, onProgress) {
     const base = { screen: 'place', mode: 'scavenge_mass' };
-    if (gid != null) { base.group = gid; groupTouched = true; }
+    if (gid != null) { base.group = gid; if (gid !== origGroup()) groupTouched = true; }
     const { doc } = await fetchHtml({ ...base, page: 0 });
     const first = parseMass(doc);
     if (!first) throw new Error('Na stránce hromadného sběru jsem nenašel data. Hromadný sběr je jen s prémiovým účtem.');
@@ -246,7 +246,7 @@
       if (r) list.push(...r.villages);
     }
     const seen = new Set();
-    return { first, doc, list: list.filter(d => d && d.village_id != null && !seen.has(+d.village_id) && seen.add(+d.village_id)) };
+    return { first, doc, pages: pages + 1, list: list.filter(d => d && d.village_id != null && !seen.has(+d.village_id) && seen.add(+d.village_id)) };
   }
 
   // id vesnic jedné skupiny; null = nepodařilo se zjistit (pak se neposílá nic – nikdy se omylem nepošle ze všech)
@@ -287,7 +287,7 @@
 
   let allVils = [];                // všechny vesnice (bez ohledu na skupiny)
   const groupVils = new Map();     // id skupiny → Set id vesnic (null = nepodařilo se načíst)
-  let allCount = 0, groupErr = '';
+  let allCount = 0, groupErr = '', shortKey = '', loadDiag = '';
   const selGroups = () => (cfg.groups || []).map(Number).filter(id => id > 0);
   async function restoreGroup(orig) {
     if (!groupTouched) return;
@@ -323,10 +323,27 @@
     groupTouched = false;
     try {
       onProgress && onProgress('Načítám hromadný sběr…');
-      // když je ve hře vybraná skupina, stránka by ukázala jen ji → vyžádat všechny vesnice
-      const r = await loadMassPages(orig ? 0 : null, onProgress);
+      // Vždy si výslovně říct o všechny vesnice (group=0) – jinak hra ukáže jen skupinu, kterou má zrovna vybranou.
+      let r = await loadMassPages(0, onProgress);
+      let list = r.list;
+      // Hra ukázala míň vesnic, než máš → zkusit to znovu a výsledky spojit (naživo se stalo, že až druhé načtení ukázalo všechny).
+      const total = +gd.player.villages || 0;
+      if (total && list.length < total && shortKey !== total + ':' + list.length) {
+        for (let k = 0; k < 2 && list.length < total; k++) {
+          onProgress && onProgress(`Hra ukázala jen ${list.length} z ${total} vesnic – načítám znovu…`);
+          await sleep(500);
+          const r2 = await loadMassPages(0);
+          const m = new Map(list.map(d => [+d.village_id, d]));
+          for (const d of r2.list) m.set(+d.village_id, d);   // novější údaje mají přednost
+          list = [...m.values()];
+          r = r2;
+        }
+      }
+      shortKey = total && list.length < total ? total + ':' + list.length : '';   // když opakování nepomohlo, příště se s ním nezdržovat
+      const sg = selectedGroup(r.doc);
+      loadDiag = `stran: ${r.pages}, stránka hlásí skupinu: ${sg < 0 ? 'neuvádí' : sg === 0 ? 'všechny' : sg}, ve hře bylo vybráno: ${orig || 'všechny'}`;
       setWorld(r.first);
-      allVils = r.list.map(normVillage);
+      allVils = list.map(normVillage);
       allCount = allVils.length;
       groupVils.clear();
       await loadGroups(r.doc);
@@ -736,7 +753,7 @@
     const total = +gd.player.villages || 0;
     sumEl.innerHTML =
       (groupErr ? `<div class="warn"><b>⛔ ${esc(groupErr)}</b></div>` : '') +
-      (total && allCount && allCount < total ? `<div class="warn">⚠️ Hra mi ukázala jen ${allCount} z ${total} tvých vesnic. Přepni ve hře skupinu na „Všechny“ a dej Načíst znovu.</div>` : '') +
+      (total && allCount < total ? `<div class="warn">⚠️ Hra mi ani na opakovaný pokus neukázala všechny vesnice – jen ${allCount} z ${total}. Zkus Načíst znovu; když to nepomůže, přepni ve hře skupinu na „Všechny“. <span class="o">(${esc(loadDiag)})</span></div>` : '') +
       (lr ? (lr.ok === lr.sent
         ? `<div style="color:#1d6b1d"><b>✅ Odesláno ${lr.ok} výprav</b> (ověřeno na stránce sběru), čekaný zisk ≈ ${fmt(lr.loot)} surovin.</div>`
         : `<div class="warn"><b>⚠️ Odešlo jen ${lr.ok} z ${lr.sent} výprav.</b> ${lr.errors.length ? 'Hra hlásí: ' + lr.errors.map(esc).join(' · ') + '. ' : ''}Zbylé jsou znovu v plánu – zkus Poslat vše ještě jednou.</div>`) : '') +
