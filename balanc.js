@@ -28,7 +28,9 @@
     smallSendPts: 1000, // (keep) pryč posílá až malá vesnice od tolika bodů; menší se jen doplňují
     prioGroups: [],   // skupiny vesnic (id ze hry), které se plní výš než ostatní – např. OFF po akci
     prioBonus: 30,    // upřednostněné vesnice mají cíl o tolik % skladu výš než ostatní
+    prioClay: 15,     // … hlína jen o tolik % skladu výš (na rekrut je jí potřeba nejmíň; co je navíc, z upřednostněné vesnice odejde)
     prioMax: 95,      // … ale nejvýš tolik % skladu
+    prioKeep: 50,     // ostatním vesnicím zůstane aspoň tolik % toho, co by měly bez upřednostnění (ať se balancují dál, jen na nižší úroveň)
     vopen: true,      // tabulka vesnic (teď → po balancu) rozbalená
     vsort: 'name',    // řazení tabulky vesnic: name = podle názvu, dev = nejdál od cíle první
   };
@@ -51,7 +53,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.8';
+  const VERSION = '1.9';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -462,15 +464,22 @@
     const pset = prioSet();
     for (const v of vs) if (pset.has(v.id)) plan.prio.add(v.id);
     const sumP = vs.reduce((a, v) => a + (plan.prio.has(v.id) ? v.storage : 0), 0), sumO = sumS - sumP;
-    const B = sumP > 0 && sumO > 0 ? Math.max(0, cfg.prioBonus) / 100 : 0, M = Math.min(1, Math.max(0.1, cfg.prioMax / 100));
-    if (!B) plan.prio.clear();
+    const canP = sumP > 0 && sumO > 0;
+    // rozdíl zvlášť pro hlínu: na rekrut je jí potřeba nejmíň, takže se jí do upřednostněných vozí míň a přebytek z nich odchází
+    const BR = { wood: canP ? Math.max(0, cfg.prioBonus) / 100 : 0, stone: canP ? Math.max(0, Math.min(cfg.prioClay, cfg.prioBonus)) / 100 : 0, iron: canP ? Math.max(0, cfg.prioBonus) / 100 : 0 };
+    const M = Math.min(1, Math.max(0.1, cfg.prioMax / 100));
+    if (!(BR.wood > 0)) plan.prio.clear();
     for (const r of RES) {
       const T = vs.reduce((a, v) => a + have(v, r), 0);
       const uni = Math.min(1, T / sumS);
+      const B = plan.prio.size ? BR[r] : 0;
       if (!B) { plan.f[r] = plan.fp[r] = uni; continue; }
+      // ostatním vždy zůstane aspoň „prioKeep“ % toho, co by měly bez upřednostnění – když surovin není dost, rozdíl se zmenší
+      const minO = uni * Math.max(0, Math.min(100, cfg.prioKeep)) / 100;
       let fo = (T - sumP * B) / sumS, fpv;
-      if (fo < 0) { fo = 0; fpv = Math.min(M, T / sumP); }                                   // nestačí ani na rozdíl → všechno jde do upřednostněných
-      else { fpv = fo + B; if (fpv > M) { fpv = M; fo = Math.min(1, (T - sumP * M) / sumO); } }   // strop upřednostněných → zbytek ostatním
+      if (fo < minO) { fo = minO; fpv = (T - sumO * fo) / sumP; }                              // nestačí na celý rozdíl → ostatním jejich minimum, zbytek upřednostněným
+      else fpv = fo + B;
+      if (fpv > M) { fpv = M; fo = Math.min(1, (T - sumP * M) / sumO); }                       // strop upřednostněných → zbytek ostatním
       if (fo >= fpv) fo = fpv = uni;                                                           // surovin je tolik, že by ostatní byly výš → všem stejně
       plan.f[r] = Math.max(0, fo); plan.fp[r] = fpv;
     }
@@ -552,7 +561,12 @@
       const ABS = cfg.mixMode === 'abs';
       const STEP = ABS ? 0.01 : 0.05;   // krok: 1 % skladu / 5 % cíle
       const tgt = (v, r) => plan.tf(v, r) * v.storage;
-      const den = (v, r) => (ABS ? v.storage : tgt(v, r));
+      // Při upřednostnění mají vesnice cíle surovin různě vysoko (u upřednostněných je hlína níž). Aby nižší cíl jedné suroviny
+      // nebrzdil ostatní, měří se úroveň suroviny v poměru k jejímu cíli: suroviny rostou společně, každá ke svému cíli.
+      // Při upřednostnění se cíle surovin liší i u ostatních vesnic (hlíny jim zbude víc), proto se tak měří všechny.
+      // Bez upřednostnění se nic nemění (úroveň = % skladu).
+      const wOf = (v, r) => { if (!plan.prio.size) return 1; const t = plan.prio.has(v.id) ? plan.fp : plan.f; const mx = Math.max(t.wood || 0, t.stone || 0, t.iron || 0); return mx > 0 ? (t[r] || 0) / mx : 1; };
+      const den = (v, r) => (ABS ? v.storage * wOf(v, r) : tgt(v, r));
       const frac = (v, r) => (den(v, r) > 0 ? (have(v, r) + recv.get(v)[r] - out.get(v)[r]) / den(v, r) : Infinity);
       // dávka z a do b: všechny suroviny, které a může dát, zvednout na společnou úroveň T
       const bundle = (a, b, cap) => {
@@ -621,12 +635,12 @@
         for (let it = 0; it < 50; it++) {
           let changed = false;
           for (const b of vs) {
-            const fin = {};
-            for (const r of RES) fin[r] = have(b, r) + recv.get(b)[r] - out.get(b)[r];
-            const top = Math.min(fin.wood, fin.stone, fin.iron) + STEP * b.storage;
+            const fin = {}, lv = {};
+            for (const r of RES) { fin[r] = have(b, r) + recv.get(b)[r] - out.get(b)[r]; lv[r] = den(b, r) > 0 ? fin[r] / den(b, r) : Infinity; }
+            const top = Math.min(lv.wood, lv.stone, lv.iron) + STEP;   // úroveň (u běžné vesnice % skladu, u upřednostněné v poměru k cíli)
             for (const r of RES) {
-              if (recv.get(b)[r] <= 0) continue;
-              let excess = Math.ceil((fin[r] - top) / 100 - 1e-9) * 100;
+              if (recv.get(b)[r] <= 0 || !(den(b, r) > 0)) continue;
+              let excess = Math.ceil((lv[r] - top) * den(b, r) / 100 - 1e-9) * 100;
               if (excess < 100) continue;
               const inbound = [...ships.values()].filter(sh => sh.to === b && sh.send[r] > 0).sort((x, y) => y.d - x.d);
               for (const sh of inbound) {
@@ -911,7 +925,9 @@
           (on.has(g.id) ? (s === null ? ' <span class="warn">(vesnice se nepodařilo načíst)</span>' : cnt != null ? ` <span class="o">(${cnt})</span>` : '') : '') + '</label>';
       }).join(' ') +
       ` <label title="O kolik % skladu výš se plní upřednostněné vesnice než ostatní.">o <input type="number" data-pbonus min="0" max="100" step="5" style="width:50px" value="${cfg.prioBonus}"> % skladu víc</label>` +
-      ` <label title="Upřednostněné vesnice se neplní nad tolik % skladu.">nejvýš do <input type="number" data-pmax min="10" max="100" step="5" style="width:50px" value="${cfg.prioMax}"> %</label>`;
+      ` <label title="Hlíny je na rekrut potřeba nejmíň, proto se jí do upřednostněných vesnic vozí míň. Co má upřednostněná vesnice hlíny navíc, odešle jinam. Když sem dáš stejné číslo jako u ostatních surovin, bere se hlína stejně jako dřevo a železo.">(hlína jen o <input type="number" data-pclay min="0" max="100" step="5" style="width:50px" value="${Math.min(cfg.prioClay, cfg.prioBonus)}"> %)</label>` +
+      ` <label title="Upřednostněné vesnice se neplní nad tolik % skladu.">nejvýš do <input type="number" data-pmax min="10" max="100" step="5" style="width:50px" value="${cfg.prioMax}"> %</label>` +
+      ` <label title="Ostatní vesnice se balancují dál, jen na nižší úroveň. Tohle číslo říká, kolik jim z jejich běžného podílu vždy zůstane: 50 = aspoň polovina toho, co by měly bez upřednostnění. Když je surovin málo, rozdíl pro upřednostněné se kvůli tomu zmenší. 0 = bez záruky (upřednostněné si můžou vzít všechno).">· ostatním nechat aspoň <input type="number" data-pkeep min="0" max="100" step="10" style="width:50px" value="${cfg.prioKeep}"> % jejich podílu</label>`;
     el.querySelectorAll('[data-gid]').forEach(cb => {
       cb.onchange = async () => {
         const id = +cb.dataset.gid;
@@ -929,6 +945,8 @@
     const num = (sel, key, lo, hi) => { const i = el.querySelector(sel); i.onchange = () => { cfg[key] = Math.max(lo, Math.min(hi, Math.round(Number(i.value) || 0))); saveCfg(); replan(); }; };
     num('[data-pbonus]', 'prioBonus', 0, 100);
     num('[data-pmax]', 'prioMax', 10, 100);
+    num('[data-pclay]', 'prioClay', 0, 100);
+    num('[data-pkeep]', 'prioKeep', 0, 100);
   }
 
   // přepočet plánu (po změně nastavení / výběru vesnic). Odeslané zásilky už jsou odečtené/přičtené v datech vesnic,
