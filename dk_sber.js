@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Hromadný sběr
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.3
 // @description  Hromadný sběr surovin: spočítá výpravy pro všechny vesnice (nebo jen pro vybranou skupinu) a pošle je na jedno kliknutí. Hlídá návrat výprav – až se vrátí, samo otevře okno, abys je poslal znovu. Funguje v Tampermonkey i z rychlé volby. Potřebuje prémiový účet (hromadný sběr).
 // @match        https://*.divokekmeny.cz/game.php*
 // @grant        none
@@ -23,7 +23,7 @@
   if (window.__dkSber && window.__dkSber.open) { if (!FROM_TM) window.__dkSber.open(); return; }
 
   // ================= NASTAVENÍ =================
-  const VERSION = '1.2';
+  const VERSION = '1.3';
   const LS_KEY = 'dkSber_' + gd.world;          // nastavení
   const ST_KEY = 'dkSber_stav_' + gd.world;     // kdy se vrátí výpravy (pro hlídání návratu)
   const UNITS_ALL = ['spear', 'sword', 'axe', 'archer', 'light', 'marcher', 'heavy', 'knight'];
@@ -46,6 +46,9 @@
     cats: { 1: true, 2: true, 3: true, 4: true },   // které úrovně sběru používat
     hoursOff: 4,        // na jak dlouho posílat útočné vesnice (h)
     hoursDef: 6,        // … obranné vesnice (h)
+    groupsMode: 'only', // only = sbírá se jen ze zaškrtnutých skupin · except = ze všech kromě zaškrtnutých
+    offGroup: 'auto',   // skupina útočných vesnic: 'auto' = skupina jménem OFF · 0 = poznat podle jednotek · jinak id skupiny
+    defGroup: 'auto',   // skupina obranných vesnic: 'auto' = skupina jménem DEF · 0 = poznat podle jednotek · jinak id skupiny
     mode: 'balanced',   // když jednotky nestačí: balanced = rozdělit, ať všechny výpravy trvají stejně; high = napřed vyšší úrovně
     minPop: 10,         // menší výpravy (v obyvatelích) neposílat
     batch: 200,         // kolik výprav nejvýš v jednom požadavku
@@ -77,6 +80,7 @@
   delete cfg.group;
   cfg.units = cfg.units || {}; cfg.keep = cfg.keep || {}; cfg.off = Array.isArray(cfg.off) ? cfg.off : [];
   if (!['balanced', 'high'].includes(cfg.mode)) cfg.mode = 'balanced';
+  if (cfg.groupsMode !== 'except') cfg.groupsMode = 'only';
   if (!['all', 'first'].includes(cfg.openWhen)) cfg.openWhen = 'all';
   const saveCfg = () => saveJSON(LS_KEY, cfg);
   const unitOn = (u) => (u === 'knight' ? cfg.units[u] === true : cfg.units[u] !== false);   // paladin jen když ho zaškrtneš
@@ -295,10 +299,28 @@
     try { await sleep(REQ_DELAY_MS); await fetchHtml({ screen: 'place', mode: 'scavenge_mass', group: orig, page: 0 }); } catch (e) { /* nic */ }
   }
   // dotáhne vesnice zaškrtnutých skupin, které ještě nejsou načtené
+  // TYP VESNICE (off/def) se bere ze skupin ze hry – ne z toho, jaké jednotky jsou zrovna doma.
+  // 'auto' = skupina, která se jmenuje OFF / DEF (nebo tak aspoň začíná); jinak skupina vybraná v nastavení.
+  function typeGroup(kind) {
+    const c = kind === 'off' ? cfg.offGroup : cfg.defGroup;
+    if (c === 'auto' || c == null) {
+      const re = kind === 'off' ? /^off/i : /^def/i, exact = kind === 'off' ? /^off$/i : /^def$/i;
+      const g = groups.find(x => exact.test(x.name.trim())) || groups.find(x => re.test(x.name.trim()));
+      return g ? g.id : 0;
+    }
+    return groups.some(g => g.id === +c) ? +c : 0;
+  }
+  // { type: 'off' | 'def' | '' , both } – '' = vesnice není v žádné z těch dvou skupin (pak se pozná podle jednotek)
+  function groupType(v) {
+    const o = groupVils.get(typeGroup('off')), d = groupVils.get(typeGroup('def'));
+    const inO = !!(o && o.has(v.id)), inD = !!(d && d.has(v.id));
+    return { type: inO ? 'off' : inD ? 'def' : '', both: inO && inD };
+  }
+  const neededGroups = () => [...new Set([...selGroups(), typeGroup('off'), typeGroup('def')].filter(id => id > 0))];
   async function fetchGroupSets(onProgress) {
-    for (const id of selGroups()) {
+    for (const id of neededGroups()) {
       if (groupVils.get(id)) continue;
-      onProgress && onProgress('Načítám vesnice skupiny…');
+      onProgress && onProgress('Načítám vesnice skupiny „' + ((groups.find(g => g.id === id) || {}).name || id) + '“…');
       groupVils.set(id, await loadGroupVillages(id, allVils));
       await sleep(REQ_DELAY_MS);
     }
@@ -316,7 +338,7 @@
     }
     const ids = new Set();
     for (const id of sel) for (const v of groupVils.get(id)) ids.add(v);
-    villages = allVils.filter(v => ids.has(v.id));
+    villages = allVils.filter(v => (cfg.groupsMode === 'except' ? !ids.has(v.id) : ids.has(v.id)));
   }
   async function loadAll(onProgress) {
     const orig = origGroup();
@@ -369,7 +391,7 @@
   const needCarry = (i, hours) => { const o = world.options[i]; const x = hours * 3600 / o.df - o.dis; return x > 0 ? Math.sqrt(Math.pow(x, 1 / o.de) / 100) / o.f : 0; };
 
   function planVillage(v, offSet) {
-    const out = { v, squads: [], note: '', type: '' };
+    const out = { v, squads: [], note: '', type: groupType(v).type, typeBy: 'group' };
     if (offSet.has(v.id)) { out.note = 'vyřazená'; return out; }
     if (!v.rally) { out.note = 'nemá shromaždiště'; return out; }
     const usable = [1, 2, 3, 4].filter(i => !v.opts[i].locked);
@@ -384,7 +406,9 @@
       total += avail[u] * cu(u);
       if (OFF_UNITS.includes(u)) offN += avail[u] * POP[u]; else if (u !== 'knight') defN += avail[u] * POP[u];
     }
-    out.type = offN > defN ? 'off' : 'def';
+    const gt = groupType(v);
+    out.type = gt.type || (offN > defN ? 'off' : 'def');
+    out.typeBy = gt.type ? (gt.both ? 'both' : 'group') : 'units';   // odkud je typ: ze skupiny, nebo jen odhad podle jednotek
     if (!free.length) { out.note = usable.every(i => v.opts[i].busyUntil) ? '' : (usable.some(i => !v.opts[i].busyUntil) ? 'volné úrovně jsou v nastavení vypnuté' : ''); return out; }
     if (!(total > 0)) { out.note = 'žádné volné jednotky'; return out; }
     const hours = out.type === 'off' ? +cfg.hoursOff : +cfg.hoursDef;
@@ -616,7 +640,13 @@
           <div class="opts" data-units></div>
           <div class="opts" data-cats></div>
           <div class="opts">
-            <label title="Na jak dlouho posílat vesnice, kde převažují útočné jednotky (sekery, lehká kavalerie, lučištníci na koni).">Doba sběru – útočné vesnice <input type="number" data-hoff min="0.5" max="48" step="0.5" style="width:60px"> h</label>
+            <b style="flex-basis:100%">Která vesnice je útočná a která obranná (podle toho se bere doba sběru)</b>
+            <label title="Vesnice z téhle skupiny jsou útočné. „automaticky“ = skupina, která se ve hře jmenuje OFF. „podle jednotek“ = odhad z toho, co je zrovna doma.">Útočné = skupina <select data-offg></select></label>
+            <label title="Vesnice z téhle skupiny jsou obranné. „automaticky“ = skupina, která se ve hře jmenuje DEF.">Obranné = skupina <select data-defg></select></label>
+            <span class="o" data-typenote></span>
+          </div>
+          <div class="opts">
+            <label title="Na jak dlouho posílat útočné vesnice.">Doba sběru – útočné vesnice <input type="number" data-hoff min="0.5" max="48" step="0.5" style="width:60px"> h</label>
             <label title="Na jak dlouho posílat vesnice, kde převažují obranné jednotky.">obranné vesnice <input type="number" data-hdef min="0.5" max="48" step="0.5" style="width:60px"> h</label>
             <label title="Co dělat, když jednotky nestačí na plnou dobu ve všech úrovních. Rovnoměrně: rozdělí je tak, aby všechny výpravy trvaly stejně dlouho (a vrátily se dřív). Vyšší úrovně: napřed naplní nejvýnosnější úrovně na plnou dobu.">Když jednotky nestačí <select data-mode><option value="balanced">rozdělit rovnoměrně</option><option value="high">napřed vyšší úrovně</option></select></label>
           </div>
@@ -675,7 +705,22 @@
     const cb = ui.q('[data-cats]');
     cb.innerHTML = '<b style="flex-basis:100%">Úrovně sběru</b>' + [1, 2, 3, 4].map(i => `<label style="white-space:nowrap"><input type="checkbox" data-c="${i}"${cfg.cats[i] !== false ? ' checked' : ''}> ${esc(world ? world.options[i].name : 'Úroveň ' + i)} <span class="o">(${Math.round((world ? world.options[i].f : LOOT_DEF[i]) * 100)} %)</span></label>`).join('');
     cb.querySelectorAll('[data-c]').forEach(c => { c.onchange = () => { cfg.cats[c.dataset.c] = c.checked; saveCfg(); replan(); }; });
+    // výběr skupin pro typ vesnice
+    for (const kind of ['off', 'def']) {
+      const key = kind + 'Group', el = ui.q(`[data-${kind}g]`), auto = groups.find(g => (kind === 'off' ? /^off/i : /^def/i).test(g.name.trim()));
+      el.innerHTML = `<option value="auto">automaticky${auto ? ' („' + esc((groups.find(g => g.id === typeGroup(kind) && (cfg[key] === 'auto' || cfg[key] == null)) || auto).name) + '“)' : ' (nenašel jsem)'}</option><option value="0">podle jednotek doma</option>` + groups.map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
+      el.value = cfg[key] === 'auto' || cfg[key] == null ? 'auto' : String(+cfg[key] || 0);
+      if (!el.value) el.value = 'auto';
+      el.onchange = () => { cfg[key] = el.value === 'auto' ? 'auto' : +el.value || 0; saveCfg(); changeGroups(); };
+    }
+    renderTypeNote();
     renderGroups();
+  }
+  function renderTypeNote() {
+    if (!ui) return;
+    const part = (kind) => { const id = typeGroup(kind), st = groupVils.get(id); return id ? `${kind} = „${(groups.find(g => g.id === id) || {}).name}“${st ? ' (' + allVils.filter(v => st.has(v.id)).length + ')' : groupVils.has(id) ? ' (nepodařilo se načíst → podle jednotek)' : ''}` : `${kind} = podle jednotek doma`; };
+    const noG = allVils.filter(v => !groupType(v).type).length;
+    ui.q('[data-typenote]').textContent = world ? `Teď: ${part('off')}, ${part('def')}.` + (noG && (typeGroup('off') || typeGroup('def')) ? ` ${noG} vesnic není ani v jedné skupině – u nich se typ odhadne podle jednotek (v tabulce „?“).` : '') : '';
   }
   // skupiny vedle sebe (jako v Balancu): nic zaškrtnuto = všechny vesnice, víc skupin = dohromady
   function renderGroups() {
@@ -689,7 +734,11 @@
         const st = groupVils.get(g.id);
         return `<label style="white-space:nowrap"><input type="checkbox" data-gid="${g.id}"${on.has(g.id) ? ' checked' : ''}> ${esc(g.name)}` +
           (on.has(g.id) ? (st ? ` <span class="o">(${[...st].filter(id => mine.has(id)).length})</span>` : groupVils.has(g.id) ? ' <span class="warn">(nenačteno)</span>' : '') : '') + '</label>';
-      }).join(' ') + (groupsNote ? ` <span class="o">${esc(groupsNote)}</span>` : '');
+      }).join(' ') +
+      (groups.length ? ` <label title="Co znamená zaškrtnutá skupina: buď se sbírá jen z jejích vesnic, nebo se z nich naopak nesbírá (třeba OFF před akcí).">zaškrtnuté: <select data-gmode><option value="only">jen z nich se sbírá</option><option value="except">z nich se nesbírá</option></select></label>` : '') +
+      (groupsNote ? ` <span class="o">${esc(groupsNote)}</span>` : '');
+    const gm = el.querySelector('[data-gmode]');
+    if (gm) { gm.value = cfg.groupsMode; gm.onchange = () => { cfg.groupsMode = gm.value === 'except' ? 'except' : 'only'; saveCfg(); if (selGroups().length) changeGroups(); }; }
     const all = el.querySelector('[data-gall]');
     all.onchange = () => { if (!selGroups().length) { all.checked = true; return; } cfg.groups = []; saveCfg(); changeGroups(); };
     el.querySelectorAll('[data-gid]').forEach(cb => {
@@ -714,7 +763,7 @@
       setStatus('⚠️ ' + e.message);
     } finally {
       busy = false;
-      renderGroups();
+      renderGroups(); renderTypeNote();
       render();
       if (groupsDirty) { groupsDirty = false; changeGroups(); }
     }
@@ -757,7 +806,7 @@
       (lr ? (lr.ok === lr.sent
         ? `<div style="color:#1d6b1d"><b>✅ Odesláno ${lr.ok} výprav</b> (ověřeno na stránce sběru), čekaný zisk ≈ ${fmt(lr.loot)} surovin.</div>`
         : `<div class="warn"><b>⚠️ Odešlo jen ${lr.ok} z ${lr.sent} výprav.</b> ${lr.errors.length ? 'Hra hlásí: ' + lr.errors.map(esc).join(' · ') + '. ' : ''}Zbylé jsou znovu v plánu – zkus Poslat vše ještě jednou.</div>`) : '') +
-      `Vesnic: <b>${villages.length}</b>${gNames.length ? ` (${gNames.length > 1 ? 'skupiny' : 'skupina'} ${gNames.map(n => '<b>' + esc(n) + '</b>').join(' + ')})` : ''} · připraveno <b>${plan.squads.length}</b> výprav z <b>${withPlan}</b> vesnic` +
+      `Vesnic: <b>${villages.length}</b>${gNames.length ? ` (${cfg.groupsMode === 'except' ? (gNames.length > 1 ? 'všechny kromě skupin' : 'všechny kromě skupiny') : (gNames.length > 1 ? 'skupiny' : 'skupina')} ${gNames.map(n => '<b>' + esc(n) + '</b>').join(' + ')})` : ''} · připraveno <b>${plan.squads.length}</b> výprav z <b>${withPlan}</b> vesnic` +
       (plan.squads.length ? ` · čekaný zisk ≈ <b>${fmt(loot)}</b> surovin` : '') + '<br>' +
       (b.n ? `⏳ Na sběru je teď <b>${b.n}</b> výprav – první se vrátí v <b>${clock(b.firstAt)}</b>, poslední v <b>${clock(b.lastAt)}</b> (za ${hms((b.lastAt - Date.now()) / 1000)})${b.approx ? ' – hra čas návratu neuvádí, je to horní odhad' : ''}.` : 'Na sběru teď není žádná výprava.') +
       (!plan.squads.length && !b.n && !groupErr ? '<div class="warn">Není co poslat – důvod je u každé vesnice v poznámce.</div>' : '') +
@@ -782,7 +831,7 @@
     vlist.innerHTML = `<table><thead><tr><th></th><th>Vesnice</th><th>Typ</th>${[1, 2, 3, 4].map(i => `<th>${esc(world.options[i].name)}</th>`).join('')}<th>Poznámka</th></tr></thead><tbody>${
       plan.rows.map(r => `<tr class="${offSet.has(r.v.id) ? 'off' : r.squads.length ? '' : ''}"><td><input type="checkbox" data-vid="${r.v.id}"${offSet.has(r.v.id) ? '' : ' checked'}></td>
         <td data-l="Vesnice">${esc(r.v.name)}${r.v.x != null ? ` <span class="o">(${r.v.x}|${r.v.y})</span>` : ''}</td>
-        <td data-l="Typ">${r.type === 'off' ? '⚔️ off' : r.type === 'def' ? '🛡️ def' : ''}</td>
+        <td data-l="Typ">${r.type === 'off' ? '⚔️ off' : r.type === 'def' ? '🛡️ def' : ''}${r.type && r.typeBy === 'units' ? ' <span class="o" title="Vesnice není ve skupině útočných ani obranných – typ je jen odhad podle jednotek, které jsou zrovna doma. Zařaď ji ve hře do skupiny, nebo vyber skupiny v Nastavení.">?</span>' : r.typeBy === 'both' ? ' <span class="o" title="Vesnice je v obou skupinách – beru ji jako útočnou.">(obě)</span>' : ''}</td>
         ${[1, 2, 3, 4].map(i => `<td data-l="${esc(world.options[i].name)}">${cell(r, i)}</td>`).join('')}
         <td class="note"${r.note ? ' data-l="Proč"' : ''}>${esc(r.note)}</td></tr>`).join('')}</tbody></table>`;
     vlist.querySelectorAll('[data-unlock]').forEach(bt => { bt.onclick = () => { const [vid, i] = bt.dataset.unlock.split(':').map(Number); unlock(vid, i); }; });
@@ -860,7 +909,7 @@
   }
 
   // ================= START =================
-  window.__dkSber = { open: () => open(false), _test: { parseMass, splitArgs, planVillage, computePlan, durOf, needCarry, setWorld, normVillage, cfg, getPlan: () => plan, getVillages: () => villages, getGroups: () => groups, getAll: () => allVils, unlock, verifyUnlocks, changeGroups, pendingUnlock, tick, busyInfo, loadAll, sendAll, reload, state: () => loadJSON(ST_KEY, null) } };
+  window.__dkSber = { open: () => open(false), _test: { parseMass, splitArgs, planVillage, computePlan, durOf, needCarry, setWorld, normVillage, cfg, getPlan: () => plan, getVillages: () => villages, getGroups: () => groups, typeGroup, groupType, getAll: () => allVils, unlock, verifyUnlocks, changeGroups, pendingUnlock, tick, busyInfo, loadAll, sendAll, reload, state: () => loadJSON(ST_KEY, null) } };
   setInterval(tick, 1000);
   tick();
   if (!FROM_TM) open(false);   // z rychlé volby: rovnou otevřít okno
