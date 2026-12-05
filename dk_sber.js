@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Hromadný sběr
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.1
 // @description  Hromadný sběr surovin: spočítá výpravy pro všechny vesnice (nebo jen pro vybranou skupinu) a pošle je na jedno kliknutí. Hlídá návrat výprav – až se vrátí, samo otevře okno, abys je poslal znovu. Funguje v Tampermonkey i z rychlé volby. Potřebuje prémiový účet (hromadný sběr).
 // @match        https://*.divokekmeny.cz/game.php*
 // @grant        none
@@ -10,7 +10,7 @@
 // ==/UserScript==
 //
 // Z rychlé volby (i na telefonu):
-//   javascript:$.getScript('https://kenjias8.github.io/dk-skripty/dk_sber.user.js');void(0);
+//   javascript:$.getScript('https://kenjias8.github.io/dk-skripty/dk_sber.js');void(0);
 //
 // Výpočet vychází z postupu ve skriptu „Mass scavenging“ od Sophie „Shinko to Kuma“ (stejné vzorce hry a stejný požadavek na server).
 
@@ -23,7 +23,7 @@
   if (window.__dkSber && window.__dkSber.open) { if (!FROM_TM) window.__dkSber.open(); return; }
 
   // ================= NASTAVENÍ =================
-  const VERSION = '1.0';
+  const VERSION = '1.1';
   const LS_KEY = 'dkSber_' + gd.world;          // nastavení
   const ST_KEY = 'dkSber_stav_' + gd.world;     // kdy se vrátí výpravy (pro hlídání návratu)
   const UNITS_ALL = ['spear', 'sword', 'axe', 'archer', 'light', 'marcher', 'heavy', 'knight'];
@@ -34,8 +34,12 @@
   const POP = { spear: 1, sword: 1, axe: 1, archer: 1, light: 4, marcher: 5, heavy: 6, knight: 10 };
   const OFF_UNITS = ['axe', 'light', 'marcher'];
   const LOOT_DEF = { 1: 0.10, 2: 0.25, 3: 0.50, 4: 0.75 };
+  const RES = ['wood', 'stone', 'iron'];
+  const RES_NAME = { wood: 'dřeva', stone: 'hlíny', iron: 'železa' };
+  const UNLOCK_USUAL = { 1: [25, 30, 25], 2: [250, 300, 250], 3: [1000, 1200, 1000], 4: [10000, 12000, 10000] };   // obvyklá cena odemčení (když ji stránka neuvede)
+  const UNLOCK_VERIFY_MS = 2500;       // za jak dlouho po kliknutí na zámek se ověří, že se úroveň odemyká
   const DEFAULTS = {
-    group: 0,           // skupina vesnic ze hry (0 = všechny)
+    groups: [],         // zaškrtnuté skupiny vesnic ze hry (nic = všechny vesnice)
     off: [],            // vesnice vyřazené ze sběru (id)
     units: {},          // které jednotky posílat (chybí = ano)
     keep: {},           // kolik kterých jednotek nechat doma
@@ -68,6 +72,9 @@
   const saveJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* nic */ } };
   const cfg = Object.assign({}, DEFAULTS, loadJSON(LS_KEY, {}));
   cfg.cats = Object.assign({ 1: true, 2: true, 3: true, 4: true }, cfg.cats || {});
+  if (!Array.isArray(cfg.groups)) cfg.groups = [];
+  if (+cfg.group > 0 && !cfg.groups.length) cfg.groups = [+cfg.group];   // starší verze uměla jen jednu skupinu
+  delete cfg.group;
   cfg.units = cfg.units || {}; cfg.keep = cfg.keep || {}; cfg.off = Array.isArray(cfg.off) ? cfg.off : [];
   if (!['balanced', 'high'].includes(cfg.mode)) cfg.mode = 'balanced';
   if (!['all', 'first'].includes(cfg.openWhen)) cfg.openWhen = 'all';
@@ -149,12 +156,14 @@
   let groupsNote = '';
   let loadedAt = 0;
 
+  // cena odemčení ze stránky ({wood, stone, iron}); null = stránka ji neuvádí
+  const costOf = (c) => (c && typeof c === 'object' && RES.every(r => +c[r] >= 0) && RES.some(r => +c[r] > 0) ? { wood: +c.wood, stone: +c.stone, iron: +c.iron } : null);
   function setWorld(p) {
     const options = {};
     for (const i of [1, 2, 3, 4]) {
       const o = (p.options && (p.options[i] || p.options[String(i)])) || {};
       options[i] = { name: o.name || ('Úroveň ' + i), f: +o.loot_factor > 0 ? +o.loot_factor : LOOT_DEF[i],
-        df: +o.duration_factor > 0 ? +o.duration_factor : 1, de: +o.duration_exponent > 0 ? +o.duration_exponent : 0.45, dis: +o.duration_initial_seconds >= 0 ? +o.duration_initial_seconds : 1800 };
+        df: +o.duration_factor > 0 ? +o.duration_factor : 1, de: +o.duration_exponent > 0 ? +o.duration_exponent : 0.45, dis: +o.duration_initial_seconds >= 0 ? +o.duration_initial_seconds : 1800, cost: costOf(o.unlock_cost) };
     }
     const carry = {};
     for (const u of UNITS) carry[u] = p.units && p.units[u] && +p.units[u].carry > 0 ? +p.units[u].carry : CARRY_DEF[u];
@@ -176,11 +185,13 @@
           busy = sn + (C > 0 ? durOf(i, C) * 1000 : 3600000); approx = true;
         }
       }
-      opts[i] = { locked: !o || o.is_locked === true, busyUntil: busy, approx };
+      const ut = o ? +o.unlock_time || 0 : 0;
+      opts[i] = { locked: !o || o.is_locked === true, busyUntil: busy, approx, unlockAt: ut > 0 ? (ut < 1e12 ? ut * 1000 : ut) : 0 };
     }
     const m = /\((\d{1,3})\|(\d{1,3})\)[^()]*$/.exec(d.village_name || '');
     return { id: +d.village_id, name: String(d.village_name || d.village_id).replace(/\s*\(\d{1,3}\|\d{1,3}\).*$/, ''), x: m ? +m[1] : null, y: m ? +m[2] : null,
-      home: d.unit_counts_home || {}, cf, rally: d.has_rally_point !== false, opts };
+      home: d.unit_counts_home || {}, cf, rally: d.has_rally_point !== false, opts,
+      res: d.res && typeof d.res === 'object' ? d.res : null };
   }
 
   // seznam skupin: dotazem hry, záložně z odkazů na stránce
@@ -274,29 +285,59 @@
     return null;
   }
 
+  let allVils = [];                // všechny vesnice (bez ohledu na skupiny)
+  const groupVils = new Map();     // id skupiny → Set id vesnic (null = nepodařilo se načíst)
   let allCount = 0, groupErr = '';
+  const selGroups = () => (cfg.groups || []).map(Number).filter(id => id > 0);
+  async function restoreGroup(orig) {
+    if (!groupTouched) return;
+    groupTouched = false;
+    try { await sleep(REQ_DELAY_MS); await fetchHtml({ screen: 'place', mode: 'scavenge_mass', group: orig, page: 0 }); } catch (e) { /* nic */ }
+  }
+  // dotáhne vesnice zaškrtnutých skupin, které ještě nejsou načtené
+  async function fetchGroupSets(onProgress) {
+    for (const id of selGroups()) {
+      if (groupVils.get(id)) continue;
+      onProgress && onProgress('Načítám vesnice skupiny…');
+      groupVils.set(id, await loadGroupVillages(id, allVils));
+      await sleep(REQ_DELAY_MS);
+    }
+  }
+  // vybere vesnice podle zaškrtnutých skupin (víc skupin = dohromady); nic zaškrtnuto = všechny
+  function applyGroups() {
+    const sel = selGroups();
+    groupErr = '';
+    if (!sel.length) { villages = allVils; return; }
+    const bad = sel.filter(id => !groupVils.get(id));
+    if (bad.length) {
+      villages = [];
+      groupErr = 'Vesnice skupiny ' + bad.map(id => '„' + ((groups.find(g => g.id === id) || {}).name || id) + '“').join(', ') + ' se nepodařilo načíst, proto se neposílá nic. Zkus Načíst znovu, nebo skupinu odškrtni.';
+      return;
+    }
+    const ids = new Set();
+    for (const id of sel) for (const v of groupVils.get(id)) ids.add(v);
+    villages = allVils.filter(v => ids.has(v.id));
+  }
   async function loadAll(onProgress) {
-    const gid = +cfg.group || 0;
     const orig = origGroup();
-    groupTouched = false; groupErr = '';
+    groupTouched = false;
     try {
       onProgress && onProgress('Načítám hromadný sběr…');
       // když je ve hře vybraná skupina, stránka by ukázala jen ji → vyžádat všechny vesnice
       const r = await loadMassPages(orig ? 0 : null, onProgress);
       setWorld(r.first);
-      let all = r.list.map(normVillage);
-      allCount = all.length;
+      allVils = r.list.map(normVillage);
+      allCount = allVils.length;
+      groupVils.clear();
       await loadGroups(r.doc);
-      if (gid && !groups.some(g => g.id === gid)) groups.push({ id: gid, name: 'skupina ' + gid });
-      if (gid) {
-        onProgress && onProgress('Načítám vesnice skupiny…');
-        const ids = await loadGroupVillages(gid, all);
-        if (ids) all = all.filter(v => ids.has(v.id));
-        else { all = []; groupErr = 'Vesnice vybrané skupiny se nepodařilo načíst, proto se neposílá nic. Zkus Načíst znovu, nebo vyber „všechny vesnice“.'; }
-      }
-      villages = all;
+      if (groups.length) {   // skupiny, které už ve hře nejsou, zahodit
+        const keep = selGroups().filter(id => groups.some(g => g.id === id));
+        if (keep.length !== selGroups().length) { cfg.groups = keep; saveCfg(); }
+      } else for (const id of selGroups()) groups.push({ id, name: 'skupina ' + id });
+      await fetchGroupSets(onProgress);
+      applyGroups();
     } finally {
-      if (groupTouched) { groupTouched = false; try { await sleep(REQ_DELAY_MS); await fetchHtml({ screen: 'place', mode: 'scavenge_mass', group: orig, page: 0 }); } catch (e) { /* nic */ } }
+      await restoreGroup(orig);
     }
     loadedAt = Date.now();
     saveState();
@@ -316,7 +357,7 @@
     if (!v.rally) { out.note = 'nemá shromaždiště'; return out; }
     const usable = [1, 2, 3, 4].filter(i => !v.opts[i].locked);
     const free = usable.filter(i => cfg.cats[i] !== false && !v.opts[i].busyUntil);
-    if (!usable.length) { out.note = 'sběr tu není odemčený'; return out; }
+    if (!usable.length) { out.note = 'sběr tu není odemčený – klikni na 🔒'; return out; }
     const units = UNITS.filter(unitOn);
     const cu = (u) => world.carry[u] * v.cf;
     const avail = {};
@@ -379,7 +420,7 @@
     const old = loadJSON(ST_KEY, null);
     if (b.approx && old && old.n) { const now = Date.now(); for (const k of ['firstAt', 'lastAt']) if (old[k] > now && b[k] > old[k]) b[k] = old[k]; }
     const same = old && Math.abs((old.lastAt || 0) - b.lastAt) < 5000 && Math.abs((old.firstAt || 0) - b.firstAt) < 5000;
-    saveJSON(ST_KEY, { n: b.n, firstAt: b.firstAt, lastAt: b.lastAt, group: +cfg.group || 0, at: Date.now(), notified: same ? !!old.notified : false });
+    saveJSON(ST_KEY, { n: b.n, firstAt: b.firstAt, lastAt: b.lastAt, groups: selGroups(), at: Date.now(), notified: same ? !!old.notified : false });
   }
   const watchTarget = (st) => (st ? (cfg.openWhen === 'first' ? st.firstAt : st.lastAt) || 0 : 0);
 
@@ -389,9 +430,9 @@
 
   async function sendAll() {
     if (busy) return;
-    busy = true; updateButtons();
+    busy = true; sending = true; updateButtons();
     try {
-      if (Date.now() - loadedAt > STALE_MS) { setStatus('Údaje jsou starší – načítám znovu…'); await loadAll(setStatus); plan = computePlan(); render(); }
+      if (Date.now() - loadedAt > STALE_MS) { setStatus('Údaje jsou starší – načítám znovu…'); await loadAll(setStatus); plan = computePlan(); renderGroups(); render(); }
       const todo = plan.squads.slice();
       if (!todo.length) { setStatus('Není co poslat.'); return; }
       const errors = [];
@@ -423,9 +464,58 @@
     } catch (e) {
       setStatus('⚠️ ' + e.message);
     } finally {
-      busy = false;
+      busy = false; sending = false;
       render();
     }
+  }
+
+  // ================= ODEMYKÁNÍ ÚROVNÍ =================
+  // Jedno kliknutí na zámek = jeden požadavek hře (stejný, jaký pošle tlačítko „Odemknout“ na stránce sběru).
+  const pendingUnlock = new Map();   // "vesnice:úroveň" → { vid, i, name, okAt }
+  let verifyTimer = null, sending = false;
+  const costTxt = (c) => RES.map(r => fmt(c[r]) + ' ' + RES_NAME[r]).join(', ');
+  const unlockCost = (i) => (world.options[i].cost ? { c: world.options[i].cost, exact: true } : { c: { wood: UNLOCK_USUAL[i][0], stone: UNLOCK_USUAL[i][1], iron: UNLOCK_USUAL[i][2] }, exact: false });
+  const lacks = (v, c) => (v.res ? RES.filter(r => (+v.res[r] || 0) < c[r]) : []);
+  async function unlock(vid, i) {
+    const v = villages.find(x => x.id === vid), key = vid + ':' + i;
+    if (!v || !world || !v.opts[i] || !v.opts[i].locked || v.opts[i].unlockAt || pendingUnlock.has(key)) return;
+    if (sending) { setStatus('Počkej, až doběhne odesílání výprav.'); return; }
+    const { c, exact } = unlockCost(i), miss = lacks(v, c);
+    if (exact && miss.length) { setStatus(`⚠️ ${v.name}: na odemčení „${world.options[i].name}“ chybí suroviny (stojí ${costTxt(c)}).`); return; }
+    pendingUnlock.set(key, { vid, i, name: v.name, okAt: 0 });
+    render();
+    try {
+      await twCall('post', 'scavenge_api', { ajaxaction: 'start_unlock' }, { village_id: vid, option_id: i });
+      pendingUnlock.get(key).okAt = Date.now();
+      setStatus(`${v.name}: odemčení „${world.options[i].name}“ odesláno, ověřuji…`);
+    } catch (e) {
+      pendingUnlock.delete(key);
+      setStatus(`⚠️ ${v.name}: odemčení „${world.options[i].name}“ se nepovedlo – ${e.message}`);
+      render();
+      return;
+    }
+    clearTimeout(verifyTimer);
+    verifyTimer = setTimeout(verifyUnlocks, UNLOCK_VERIFY_MS);   // víc kliknutí po sobě se ověří najednou
+  }
+  // načte stránku znovu a podívá se, jestli se úrovně opravdu odemykají
+  async function verifyUnlocks() {
+    clearTimeout(verifyTimer);
+    if (busy) { verifyTimer = setTimeout(verifyUnlocks, 1000); return; }
+    const start = Date.now();
+    await reload();
+    const okL = [], bad = [];
+    for (const [key, p] of [...pendingUnlock]) {
+      if (!p.okAt || p.okAt > start) continue;
+      pendingUnlock.delete(key);
+      const v = allVils.find(x => x.id === p.vid), o = v && v.opts[p.i];
+      (o && (!o.locked || o.unlockAt) ? okL : bad).push(p);
+    }
+    if (okL.length || bad.length) {
+      setStatus((okL.length ? `✅ Odemyká se: ${okL.length}× ` : '') + (bad.length ? `⚠️ Hra odemčení nepotvrdila (${bad.map(p => p.name + ' – ' + world.options[p.i].name).join(', ')}) – nejspíš chybí suroviny, nebo je potřeba napřed odemknout nižší úroveň.` : ''));
+      try { if (window.UI && okL.length) window.UI.SuccessMessage(`Sběr: odemyká se ${okL.length} úrovní`, 2500); } catch (e) { /* nic */ }
+    }
+    render();
+    if (pendingUnlock.size) verifyTimer = setTimeout(verifyUnlocks, UNLOCK_VERIFY_MS);
   }
 
   // ================= UI =================
@@ -467,6 +557,8 @@
       #dksb .ic{display:inline-block;width:12px;height:12px;vertical-align:middle;margin:0 2px 0 4px;border-radius:2px}
       #dksb .ft{padding:8px 10px;border-top:1px solid #7d510f;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#ead6a6;border-radius:0 0 6px 6px}
       #dksb .ft .st{flex:1;min-width:160px}
+      #dksb .lk{padding:0 7px !important;font-size:13px !important;line-height:20px;cursor:pointer}
+      #dksb .lk.no{opacity:.45}
       #dksb .optbox{margin-bottom:8px;background:#fff8e6;border:1px solid #e3d3a6;border-radius:4px;padding:2px 8px}
       #dksb .optbox > summary{cursor:pointer;font-weight:bold;padding:4px 0}
       #dksb .optbox .opts{border:none;background:none;padding:4px 0;margin:0}
@@ -520,7 +612,7 @@
           </div>
         </details>
         <div class="row2">
-          <label><b>Skupina:</b> <select data-group></select></label>
+          <span data-grow style="display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center"></span>
           <button type="button" class="btn" data-load>🔄 Načíst znovu</button>
         </div>
         <div class="sum" data-sum>Načítám…</div>
@@ -552,8 +644,6 @@
         if (Notification.permission !== 'granted') Notification.requestPermission().then(p => { if (p !== 'granted') { el.checked = false; cfg.notify = false; saveCfg(); setStatus('Oznámení nejsou v prohlížeči povolená.'); } });
       } catch (e) { /* nic */ }
     });
-    const gs = ui.q('[data-group]');
-    gs.onchange = () => { cfg.group = +gs.value || 0; saveCfg(); reload(); };
     const vbox = ui.q('[data-vbox]');
     vbox.addEventListener('toggle', () => { if (cfg.vopen !== vbox.open) { cfg.vopen = vbox.open; saveCfg(); } });
   }
@@ -568,11 +658,49 @@
     const cb = ui.q('[data-cats]');
     cb.innerHTML = '<b style="flex-basis:100%">Úrovně sběru</b>' + [1, 2, 3, 4].map(i => `<label style="white-space:nowrap"><input type="checkbox" data-c="${i}"${cfg.cats[i] !== false ? ' checked' : ''}> ${esc(world ? world.options[i].name : 'Úroveň ' + i)} <span class="o">(${Math.round((world ? world.options[i].f : LOOT_DEF[i]) * 100)} %)</span></label>`).join('');
     cb.querySelectorAll('[data-c]').forEach(c => { c.onchange = () => { cfg.cats[c.dataset.c] = c.checked; saveCfg(); replan(); }; });
-    const gs = ui.q('[data-group]');
-    gs.innerHTML = '<option value="0">všechny vesnice</option>' + groups.map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
-    gs.value = String(+cfg.group || 0);
-    if (gs.value !== String(+cfg.group || 0)) gs.value = '0';
-    gs.title = groupsNote ? 'Pozor: ' + groupsNote : 'Sběr se pošle jen z vesnic vybrané skupiny (skupiny ze hry).';
+    renderGroups();
+  }
+  // skupiny vedle sebe (jako v Balancu): nic zaškrtnuto = všechny vesnice, víc skupin = dohromady
+  function renderGroups() {
+    if (!ui) return;
+    const el = ui.q('[data-grow]');
+    const on = new Set(selGroups());
+    const mine = new Set(allVils.map(v => v.id));
+    el.innerHTML = '<b title="Sběr se pošle jen z vesnic zaškrtnutých skupin (skupiny ze hry). Víc zaškrtnutých skupin se sečte. Když není zaškrtnutá žádná, posílá se ze všech vesnic.">Skupiny:</b> ' +
+      `<label style="white-space:nowrap"><input type="checkbox" data-gall${on.size ? '' : ' checked'}> všechny vesnice</label> ` +
+      groups.map(g => {
+        const st = groupVils.get(g.id);
+        return `<label style="white-space:nowrap"><input type="checkbox" data-gid="${g.id}"${on.has(g.id) ? ' checked' : ''}> ${esc(g.name)}` +
+          (on.has(g.id) ? (st ? ` <span class="o">(${[...st].filter(id => mine.has(id)).length})</span>` : groupVils.has(g.id) ? ' <span class="warn">(nenačteno)</span>' : '') : '') + '</label>';
+      }).join(' ') + (groupsNote ? ` <span class="o">${esc(groupsNote)}</span>` : '');
+    const all = el.querySelector('[data-gall]');
+    all.onchange = () => { if (!selGroups().length) { all.checked = true; return; } cfg.groups = []; saveCfg(); changeGroups(); };
+    el.querySelectorAll('[data-gid]').forEach(cb => {
+      cb.onchange = () => { const st = new Set(selGroups()); if (cb.checked) st.add(+cb.dataset.gid); else st.delete(+cb.dataset.gid); cfg.groups = [...st]; saveCfg(); all.checked = !st.size; changeGroups(); };
+    });
+  }
+  // změna zaškrtnutých skupin: vesnice už načtené jsou, stačí dotáhnout členy skupiny
+  let groupsDirty = false;
+  async function changeGroups() {
+    if (busy) { groupsDirty = true; return; }
+    if (!world || Date.now() - loadedAt > STALE_MS) { reload(); return; }
+    busy = true; updateButtons();
+    const orig = origGroup();
+    try {
+      groupTouched = false;
+      try { await fetchGroupSets(setStatus); } finally { await restoreGroup(orig); }
+      applyGroups();
+      saveState();
+      plan = computePlan();
+      setStatus(`Načteno ${villages.length} vesnic.`);
+    } catch (e) {
+      setStatus('⚠️ ' + e.message);
+    } finally {
+      busy = false;
+      renderGroups();
+      render();
+      if (groupsDirty) { groupsDirty = false; changeGroups(); }
+    }
   }
 
   async function reload() {
@@ -588,6 +716,7 @@
     } finally {
       busy = false;
       render();
+      if (groupsDirty) { groupsDirty = false; changeGroups(); }
     }
   }
   function replan() { plan = computePlan(); render(); }
@@ -602,7 +731,7 @@
     const sn = serverNow(), b = busyInfo();
     const withPlan = plan.rows.filter(r => r.squads.length).length;
     const loot = plan.squads.reduce((a, s) => a + s.loot, 0);
-    const gName = (+cfg.group ? (groups.find(g => g.id === +cfg.group) || {}).name : '') || '';
+    const gNames = selGroups().map(id => (groups.find(g => g.id === id) || {}).name || ('skupina ' + id));
     const lr = lastResult && Date.now() - lastResult.at < 10 * 60000 ? lastResult : null;
     const total = +gd.player.villages || 0;
     sumEl.innerHTML =
@@ -611,7 +740,7 @@
       (lr ? (lr.ok === lr.sent
         ? `<div style="color:#1d6b1d"><b>✅ Odesláno ${lr.ok} výprav</b> (ověřeno na stránce sběru), čekaný zisk ≈ ${fmt(lr.loot)} surovin.</div>`
         : `<div class="warn"><b>⚠️ Odešlo jen ${lr.ok} z ${lr.sent} výprav.</b> ${lr.errors.length ? 'Hra hlásí: ' + lr.errors.map(esc).join(' · ') + '. ' : ''}Zbylé jsou znovu v plánu – zkus Poslat vše ještě jednou.</div>`) : '') +
-      `Vesnic: <b>${villages.length}</b>${gName ? ` (skupina <b>${esc(gName)}</b>)` : ''} · připraveno <b>${plan.squads.length}</b> výprav z <b>${withPlan}</b> vesnic` +
+      `Vesnic: <b>${villages.length}</b>${gNames.length ? ` (${gNames.length > 1 ? 'skupiny' : 'skupina'} ${gNames.map(n => '<b>' + esc(n) + '</b>').join(' + ')})` : ''} · připraveno <b>${plan.squads.length}</b> výprav z <b>${withPlan}</b> vesnic` +
       (plan.squads.length ? ` · čekaný zisk ≈ <b>${fmt(loot)}</b> surovin` : '') + '<br>' +
       (b.n ? `⏳ Na sběru je teď <b>${b.n}</b> výprav – první se vrátí v <b>${clock(b.firstAt)}</b>, poslední v <b>${clock(b.lastAt)}</b> (za ${hms((b.lastAt - Date.now()) / 1000)})${b.approx ? ' – hra čas návratu neuvádí, je to horní odhad' : ''}.` : 'Na sběru teď není žádná výprava.') +
       (!plan.squads.length && !b.n && !groupErr ? '<div class="warn">Není co poslat – důvod je u každé vesnice v poznámce.</div>' : '') +
@@ -620,7 +749,14 @@
     const offSet = new Set(cfg.off.map(Number));
     const cell = (r, i) => {
       const o = r.v.opts[i];
-      if (o.locked) return '<span class="o" title="Úroveň není odemčená">🔒</span>';
+      if (o.locked) {
+        const key = r.v.id + ':' + i;
+        if (pendingUnlock.has(key)) return '<span class="o">⏳ odemykám…</span>';
+        if (o.unlockAt) return `<span class="o" title="Úroveň se právě odemyká">🔓 do ${clock(Date.now() + (o.unlockAt - sn))}</span>`;
+        const { c, exact } = unlockCost(i), miss = lacks(r.v, c);
+        const tip = `Klikni a úroveň se začne odemykat. ${exact ? 'Cena' : 'Obvyklá cena'}: ${costTxt(c)}.` + (r.v.res ? ` Ve vesnici je ${RES.map(x => fmt(r.v.res[x]) + ' ' + RES_NAME[x]).join(', ')}${miss.length ? ' – ' + (exact ? 'nestačí' : 'asi nestačí') + ' (' + miss.map(x => RES_NAME[x]).join(', ') + ')' : ''}.` : '');
+        return `<button type="button" class="btn lk${miss.length ? ' no' : ''}" data-unlock="${key}" title="${esc(tip)}">🔒</button>`;
+      }
       if (o.busyUntil > sn) return `<span class="o" title="Výprava je na cestě">⏳ do ${clock(Date.now() + (o.busyUntil - sn))}</span>`;
       const s = r.squads.find(x => x.opt === i);
       if (s) return `<b class="good" title="${esc(unitsTxt(s.units))} · zisk ≈ ${fmt(s.loot)}">${fmt(Object.values(s.units).reduce((a, n) => a + n, 0))} j.</b> <span class="o">${hms(s.dur)}</span>`;
@@ -632,6 +768,7 @@
         <td data-l="Typ">${r.type === 'off' ? '⚔️ off' : r.type === 'def' ? '🛡️ def' : ''}</td>
         ${[1, 2, 3, 4].map(i => `<td data-l="${esc(world.options[i].name)}">${cell(r, i)}</td>`).join('')}
         <td class="note"${r.note ? ' data-l="Proč"' : ''}>${esc(r.note)}</td></tr>`).join('')}</tbody></table>`;
+    vlist.querySelectorAll('[data-unlock]').forEach(bt => { bt.onclick = () => { const [vid, i] = bt.dataset.unlock.split(':').map(Number); unlock(vid, i); }; });
     vlist.querySelectorAll('[data-vid]').forEach(cb => {
       cb.onchange = () => { const s = new Set(cfg.off.map(Number)); if (cb.checked) s.delete(+cb.dataset.vid); else s.add(+cb.dataset.vid); cfg.off = [...s]; saveCfg(); replan(); };
     });
@@ -706,7 +843,7 @@
   }
 
   // ================= START =================
-  window.__dkSber = { open: () => open(false), _test: { parseMass, splitArgs, planVillage, computePlan, durOf, needCarry, setWorld, normVillage, cfg, getPlan: () => plan, getVillages: () => villages, getGroups: () => groups, tick, busyInfo, loadAll, sendAll, reload, state: () => loadJSON(ST_KEY, null) } };
+  window.__dkSber = { open: () => open(false), _test: { parseMass, splitArgs, planVillage, computePlan, durOf, needCarry, setWorld, normVillage, cfg, getPlan: () => plan, getVillages: () => villages, getGroups: () => groups, getAll: () => allVils, unlock, verifyUnlocks, changeGroups, pendingUnlock, tick, busyInfo, loadAll, sendAll, reload, state: () => loadJSON(ST_KEY, null) } };
   setInterval(tick, 1000);
   tick();
   if (!FROM_TM) open(false);   // z rychlé volby: rovnou otevřít okno
