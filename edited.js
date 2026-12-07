@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Auto označení příchozích útoků
 // @namespace    http://tampermonkey.net/
-// @version      5.18
+// @version      5.20
 // @description  Na stránce Přehledy → Příchozí odhadne typ jednotky u příchozích útoků a ukáže odznak. Příchozí podpory nechává být (neoznačuje je ani nepočítá mezi útoky); když podpora dopadne mezi útoky vlaku šlechty, označí vlak jako chycený a u slabé podpory napíše MÁLO JEDNOTEK (i na stránce Informace o vesnici). U napadených vesnic ukáže, kolik obranných jednotek v nich stojí a jestli tam je paladin. Útoky ze stejné nepřátelské vesnice obarví stejnou barvou a ukáže přehled útočících vesnic. Hlasitý alarm při ochraně proti botům nebo odhlášení. Odznaky se ukládají podle ID příkazu (přežijí reload i půlnoc). Obnovuje jen stránku příchozích, a jen když na PC zrovna nepracuješ. Ve hře sám nic nemění; jen na tvé kliknutí na „✏️ Označit podle skriptu“ přejmenuje zaškrtnuté útoky podle odznaku.
 // @match        https://*.divokekmeny.cz/game.php*
 // @match        https://*.tribalwars.net/game.php*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '5.18';
+    const VERSION = '5.20';
     const FROM_TM = typeof GM_info !== 'undefined';   // spuštěno z Tampermonkey (jinak z rychlé volby)
     const say = (t) => { try { if (window.UI && typeof window.UI.InfoMessage === 'function') window.UI.InfoMessage(t, 3000); } catch (e) { /* nic */ } };
     // druhé spuštění na stejné stránce (dvojí kliknutí v rychlé volbě, nebo rychlá volba + Tampermonkey) nic nezdvojuje
@@ -661,6 +661,7 @@
     const DEF_TTL_MS = 3 * 60 * 1000;   // stav vesnice se načítá nejvýš jednou za 3 minuty
     const DEF_AUTO_MAX = 5;             // tolik napadených vesnic se načte samo; když jich je víc, až na kliknutí
     const DEF_SHOW_MAX = 12;
+    const SUP_AUTO_MAX = 40;            // u tolika podpor na vesnici se jednotky načtou samy (po jedné, s odstupem)
     const defCache = new Map();         // id vesnice -> { at, total, rows, wall, flag } | { at, na } | { at, err }
     const defPending = new Set();
     let defChain = Promise.resolve();
@@ -690,18 +691,29 @@
         const m = /\/unit_([a-z]+)[@._]/.exec(src) || /\/unit\/(?:tiny\/|big\/)?([a-z]+)[@._]/.exec(src);
         return m && UNIT_NAMES[m[1]] ? m[1] : null;
     }
+    // buňky řádku podle skutečného sloupce (sloučené buňky – colspan – zabírají víc sloupců)
+    function defCols(tr) {
+        const out = [];
+        let k = 0;
+        for (const c of tr.cells) { const span = Math.max(1, parseInt(c.getAttribute('colspan'), 10) || 1); out.push({ cell: c, from: k, span }); k += span; }
+        out.width = k;
+        return out;
+    }
+    // buňka přesně na daném sloupci; sloučená buňka přes víc sloupců se nebere (není to číslo jedné jednotky)
+    function defCellAt(cols, idx) { const c = cols.find(x => idx >= x.from && idx < x.from + x.span); return c && c.span === 1 ? c.cell : null; }
     function defFindUnitHeader(table) {
         for (const row of table.rows) {
             const cols = [];
-            [...row.cells].forEach((c, i) => {
-                const img = c.querySelector('img');
+            for (const c of defCols(row)) {
+                const img = c.cell.querySelector('img');
                 const u = img && defUnitFromSrc(img.getAttribute('src') || img.src);
-                if (u) cols.push({ idx: i, unit: u });
-            });
-            if (cols.length >= 3) return { row, cols };
+                if (u) cols.push({ idx: c.from, unit: u });
+            }
+            if (cols.length >= 3) return { row, cols, width: defCols(row).width };
         }
         return null;
     }
+    // Nádvoří → Jednotky → tabulka „Obrana“: řádek „Z této vesnice“ + řádky podpor (obyčejné buňky), pod nimi součty (záhlavové buňky).
     function parsePlaceDefense(doc) {
         let table = doc.querySelector('#units_home');
         if (!table) {
@@ -717,29 +729,27 @@
         if (!table) return null;
         const h = defFindUnitHeader(table);
         if (!h) return null;
-        const total = {};
-        let rows = 0;
-        for (const tr of table.rows) {
-            if (tr === h.row || tr.querySelector('th')) continue;
-            if (tr.cells.length < h.row.cells.length - 1) continue;   // patička s tlačítkem
-            if (!tr.cells[0].textContent.trim()) continue;
+        const readRow = (tr) => {
+            const cols = defCols(tr), t = {};
             let any = false;
-            for (const c of h.cols) {
-                const n = defNum(tr.cells[c.idx]);
-                if (n) { total[c.unit] = (total[c.unit] || 0) + n; any = true; }
-            }
-            if (any) rows++;
-        }
-        if (rows) return { total, rows, from: 'nádvoří' };
-        // Žádný řádek s jednotkami se nenašel (jiné rozložení stránky, třeba v mobilní aplikaci):
-        // vzít řádek se součtem – poslední řádek tabulky, který má u jednotek čísla (jeden řádek, ať se nic nesčítá dvakrát).
-        let sum = null;
+            for (const c of h.cols) { const n = defNum(defCellAt(cols, c.idx)); if (n) { t[c.unit] = n; any = true; } }
+            return any ? t : null;
+        };
+        const total = {};
+        let rows = 0, sum = null;
         for (const tr of table.rows) {
             if (tr === h.row) continue;
-            const t = {};
-            let any = false;
-            for (const c of h.cols) { const n = defNum(tr.cells[c.idx]); if (n) { t[c.unit] = n; any = true; } }
-            if (any) sum = t;
+            const t = readRow(tr);
+            if (!t) continue;
+            // řádky se součtem (záhlavové buňky nebo nadpis „Celkem“) se nesčítají – poslední z nich je celkový součet
+            if (tr.querySelector('th') || /^\s*(celkem|součet|dohromady)/i.test(tr.textContent)) { sum = t; continue; }
+            for (const [u, n] of Object.entries(t)) total[u] = (total[u] || 0) + n;
+            rows++;
+        }
+        if (rows) {
+            // kontrola proti součtu, který ukazuje hra (když je na stránce)
+            const same = !sum || [...new Set([...Object.keys(total), ...Object.keys(sum)])].every(u => (total[u] || 0) === (sum[u] || 0));
+            return { total, rows, from: 'nádvoří', check: sum ? (same ? 'sedí se součtem hry' : 'NESEDÍ se součtem hry') : 'bez součtu' };
         }
         if (sum) return { total: sum, rows: 1, from: 'nádvoří (součet)' };
         return { total, rows: 0, from: 'nádvoří', empty: true };
@@ -753,7 +763,7 @@
             const u = el.getAttribute('data-count');
             if (!UNIT_NAMES[u]) continue;
             const n = parseInt((el.textContent || '').replace(/[^\d]/g, ''), 10) || 0;
-            if (n) { total[u] = (total[u] || 0) + n; }
+            if (n) total[u] = Math.max(total[u] || 0, n);   // stejné číslo bývá na stránce dvakrát – nesčítat
             any = true;
         }
         if (!any) {   // starší zápis: obrázek jednotky a vedle něj tučně počet
@@ -774,9 +784,24 @@
     }
     // vlajka z náhledu vesnice (okénko Vlajka):
     //   null = okénko se nenašlo (nevím) · { none:1 } = bez vlajky · { def:true/false, text } = přiřazená vlajka
+    // Náhled bez okénka Vlajka: vlajka bývá mezi efekty vesnice (okénko Efekty).
+    //   našla se → { def, text } · okénko Efekty je, vlajka v něm ne a hra vlajky má (odkaz na obrazovku vlajek) → bez vlajky · jinak nevím
+    function parseFlagFromEffects(doc) {
+        const box = doc.querySelector('#show_effects');
+        if (!box) return null;
+        const items = [...box.querySelectorAll('tr, li, .effect, .village_overview_effect')].filter(e => !e.querySelector('tr, li'));
+        const isFlag = (e) => /vlajk/i.test(e.textContent + ' ' + [...e.querySelectorAll('*')].map(x => (x.getAttribute('title') || '') + ' ' + (x.getAttribute('data-title') || '') + ' ' + (x.getAttribute('alt') || '')).join(' ')) || [...e.querySelectorAll('img')].some(i => /flag/i.test(i.getAttribute('src') || ''));
+        const hit = items.find(isFlag) || (isFlag(box) && !items.length ? box : null);
+        if (hit) {
+            const text = (hit.textContent + ' ' + [...hit.querySelectorAll('*')].map(x => ['title', 'data-title', 'alt'].map(a => x.getAttribute(a) || '').join(' ')).join(' ')).replace(/\s+/g, ' ').trim();
+            const pm = /(\+?\s*\d+(?:[.,]\d+)?\s*%)\s*([A-Za-zÀ-ž ]{0,28})/.exec(text);
+            return { def: /obrann/i.test(text), text: pm ? (pm[1].replace(/\s+/g, '') + ' ' + pm[2].trim()).trim() : '' };
+        }
+        return doc.querySelector('a[href*="screen=flags"]') ? { none: 1 } : null;
+    }
     function parseFlag(doc) {
         const box = doc.querySelector('#show_flags') || [...doc.querySelectorAll('[id]')].find(e => /flag/i.test(e.id));
-        if (!box) return null;
+        if (!box) return parseFlagFromEffects(doc);
         const vis = box.cloneNode(true);
         // schované části (výběr vlajek apod.) nepočítat
         [...vis.querySelectorAll('[style]')].filter(e => /display\s*:\s*none/i.test(e.getAttribute('style') || '')).forEach(e => e.remove());
@@ -791,6 +816,21 @@
         // obranná vlajka: podle popisu („obranná síla“), jinak podle čísla obrázku (4 = obranná síla)
         const def = /obrann/i.test(text) || (!!tm && tm[1] === '4' && !/útočn|produkc|surovin|rekrut|štěst|obyvatel|minc|kořist/i.test(text));
         return { def, text: label };
+    }
+    // Podpory na cestě, které dopadnou před 1. útokem: kolik v nich jde jednotek.
+    // { n, known, pending, hidden, total: {jednotka: počet}, pop } – jednotky podpory hra ukazuje v detailu příkazu
+    function incomingSupport(a, load) {
+        const out = { n: (a.supIds || []).length, known: 0, pending: 0, hidden: 0, skipped: 0, total: {}, pop: 0 };
+        const cache = loadUnitCache();
+        (a.supIds || []).forEach((id, i) => {
+            if (!id) { out.hidden++; return; }
+            const c = cache[id];
+            if (c && c.u) { out.known++; for (const [u, n] of Object.entries(c.u)) out.total[u] = (out.total[u] || 0) + n; return; }
+            if (c && (c.na || c.err)) { out.hidden++; return; }
+            if (load && i < SUP_AUTO_MAX) { requestUnits(id); out.pending++; } else out.skipped++;
+        });
+        out.pop = DEF_UNITS.reduce((s, u) => s + (out.total[u] || 0) * DEF_POP[u], 0);
+        return out;
     }
     function requestDefense(vid, force) {
         const c = defCache.get(vid);
@@ -846,14 +886,26 @@
                 const pop = DEF_UNITS.reduce((s, u) => s + (c.total[u] || 0) * DEF_POP[u], 0);
                 const other = Object.entries(c.total).filter(([u]) => !DEF_UNITS.includes(u) && u !== 'knight').map(([u, n]) => `${(UNIT_NAMES[u] || u).replace(/^\S+\s/, '')} ${fmtN(n)}`).join(', ');
                 const need = a.offs * per;
-                txt = `<span title="${esc('Ve vesnici stojí (vlastní + podpory, ' + c.rows + ' řádků, zdroj: ' + (c.from || 'nádvoří') + '): ' + DEF_UNITS.map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u] || 0)).join(', ') + (other ? ' · ostatní: ' + other : '') + '. Obyvatelé: kopí, meč a luk 1, těžká kavalerie 6.')}">` +
+                // co ještě dopadne před 1. útokem
+                const inc = incomingSupport(a, auto);
+                const atHit = pop + inc.pop;   // obrana ve chvíli 1. útoku (to, co stojí teď + podpory na cestě)
+                const incTxt = !inc.n ? '' :
+                    ` · <span title="${esc('Podpory na cestě, které dopadnou před 1. útokem: ' + (inc.known ? DEF_UNITS.map(u => DEF_SHORT[u] + ' ' + fmtN(inc.total[u] || 0)).join(', ') + (inc.total.knight ? ', paladin ' + inc.total.knight : '') : 'jednotky zatím neznám') + '. Počet jednotek hra ukazuje v detailu příkazu podpory.')}">před 1. útokem dopadne ještě <b>${inc.n}×</b> podpora` +
+                    (inc.known ? `: <b>+${fmtN(inc.pop)}</b> obyv. (${DEF_UNITS.filter(u => inc.total[u]).map(u => DEF_SHORT[u] + ' ' + fmtN(inc.total[u])).join(' · ') || 'žádný def'})` : '') +
+                    (inc.pending ? ` <span style="color:#6b5a3a">(načítám ${inc.pending}…)</span>` : '') +
+                    (inc.hidden ? ` <span style="color:#8b0000">(u ${inc.hidden} nevidím jednotky)</span>` : '') +
+                    (inc.skipped ? ` <span style="color:#8b0000">(${inc.skipped} nenačteno)</span>` : '') +
+                    (inc.known ? ` → při útoku <b>${fmtN(atHit)}</b>` : '') + '</span>';
+                txt = `<span title="${esc('Ve vesnici stojí (vlastní + podpory, ' + c.rows + ' řádků, zdroj: ' + (c.from || 'nádvoří') + (c.check ? ', ' + c.check : '') + '): ' + DEF_UNITS.map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u] || 0)).join(', ') + (other ? ' · ostatní: ' + other : '') + '. Obyvatelé: kopí, meč a luk 1, těžká kavalerie 6.')}">` +
                     `obrana <b>${fmtN(pop)}</b> obyv. (${DEF_UNITS.filter(u => c.total[u]).map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u])).join(' · ') || 'nic'})</span>` +
                     (c.unsure ? ' <b style="color:#8b0000" title="Na nádvoří jsem nenašel žádné jednotky a náhled vesnice je neuvádí – nula nemusí být pravda. Klikni na 🛠 nesedí to? a pošli mi údaje.">(nejisté!)</b>' : '') +
                     (a.offs
                         ? ` · <span title="Za offku se počítá každý útok kromě špehů a šlechticů; vlak bez čističe = 1 offka (jde s 1. šlechticem). Fejk od offky rozeznat nejde.">${a.offs === 1 ? 'jde' : a.offs <= 4 ? 'jdou' : 'jde'} <b>${a.offs}</b> ${defOffWord(a.offs)} × ${defK(per)} = potřeba ${fmtN(need)}</span> → ` +
-                          (pop >= need ? `<b style="${DEF_CHIP_OK}">DOST DEFU</b>` : `<b style="${DEF_CHIP_BAD}">MÁLO DEFU</b> chybí <b>${fmtN(need - pop)}</b>`)
+                          (atHit >= need ? `<b style="${DEF_CHIP_OK}">DOST DEFU</b>` + (pop < need ? ' <span style="color:#6b5a3a">(až s podporami na cestě)</span>' : '')
+                              : `<b style="${DEF_CHIP_BAD}">MÁLO DEFU</b> chybí <b>${fmtN(need - atHit)}</b>` + (inc.pending || inc.hidden || inc.skipped ? ' <span style="color:#6b5a3a">(bez podpor, u kterých neznám jednotky)</span>' : ''))
                         : ' · <span style="color:#6b5a3a">jdou jen špehové</span>') +
-                    ' · paladin ' + (c.total.knight ? '<b style="color:#1d6b1d">ANO</b>' : `<b style="${DEF_CHIP_BAD}">NE</b>`) +
+                    incTxt +
+                    ' · paladin ' + (c.total.knight ? '<b style="color:#1d6b1d">ANO</b>' : inc.total.knight ? '<b style="color:#1d6b1d">dorazí před útokem</b>' : `<b style="${DEF_CHIP_BAD}">NE</b>`) +
                     ' · ' + (c.wall == null ? '<span style="color:#6b5a3a">hradby nevidím</span>'
                         : c.wall >= WALL_TARGET ? `hradby <b style="color:#1d6b1d">${c.wall} ✓</b>`
                             : `<b style="${DEF_CHIP_BAD}">⚠️ HRADBY ${c.wall}</b> (má být ${WALL_TARGET})`) +
@@ -865,7 +917,7 @@
             else if (c && c.err) txt = '<span style="color:#8b0000">nepodařilo se načíst</span>';
             else if (!a.vid) txt = '<span style="color:#6b5a3a">neznám číslo vesnice</span>';
             else txt = auto || defPending.has(a.vid) ? '<span style="color:#6b5a3a">načítám…</span>' : '<span style="color:#6b5a3a">nenačteno</span>';
-            return `<b>${a.tname.replace(/</g, '&lt;')} (${a.target})</b>: ${txt}` + (a.supBefore ? ` · před 1. útokem dopadne ještě <b>${a.supBefore}×</b> podpora` : '');
+            return `<b>${a.tname.replace(/</g, '&lt;')} (${a.target})</b>: ${txt}` + (a.supBefore && !(c && c.total) ? ` · před 1. útokem dopadne ještě <b>${a.supBefore}×</b> podpora` : '');
         });
         // víc vesnic = každá na vlastním řádku (ať se to dá rychle přečíst)
         return '🧱 <b>Ve vesnici teď:</b> ' + (parts.length > 1 ? '<br>&nbsp;• ' + parts.join('<br>&nbsp;• ') + '<br>&nbsp;' : parts.join('')) +
@@ -908,6 +960,8 @@
             out.push(' jednotky: ' + JSON.stringify(parseOverviewUnits(doc)) + ' · [data-count] ' + doc.querySelectorAll('[data-count]').length + ' · #show_units ' + (doc.querySelector('#show_units') ? 'ano' : 'ne'));
             const fl = [...doc.querySelectorAll('[id]')].filter(e => /flag/i.test(e.id));
             out.push(' vlajka: přečteno ' + JSON.stringify(parseFlag(doc)) + ' · prvky: ' + (fl.length ? fl.slice(0, 4).map(e => '#' + e.id + ' „' + cut(e.textContent, 90) + '“ obr: ' + [...e.querySelectorAll('img')].slice(0, 3).map(i => (i.getAttribute('src') || '').split('/').slice(-2).join('/')).join(',')).join(' || ') : 'žádný prvek s „flag“ v id'));
+            const ef = doc.querySelector('#show_effects');
+            out.push(' efekty: ' + (ef ? '„' + cut(ef.textContent, 260) + '“ obr: ' + [...ef.querySelectorAll('img')].slice(0, 6).map(i => (i.getAttribute('src') || '').split('/').slice(-2).join('/')).join(',') + ' · popisky: ' + cut([...ef.querySelectorAll('[title], [data-title]')].map(x => x.getAttribute('title') || x.getAttribute('data-title')).join(' | '), 200) : 'okénko není') + ' · odkaz na vlajky: ' + (doc.querySelector('a[href*="screen=flags"]') ? 'ano' : 'ne'));
             out.push(' okénka: ' + [...doc.querySelectorAll('[id^="show_"], .widget[id], .vis.widget')].slice(0, 30).map(e => e.id || e.className).join(', '));
         } catch (e) { out.push('NÁHLED: chyba ' + e.message); }
         return out.join('\n');
@@ -1021,7 +1075,8 @@
             const closeWave = () => { const o = wave.filter(x => !x.noble && !x.spy).length; offs += o || (wave.some(x => x.noble) ? 1 : 0); wave = []; };
             for (const a of att) { if (wave.length && a.t - wave[wave.length - 1].t > SNIPE_WAVE_GAP_MS) closeWave(); wave.push(a); }
             closeWave();
-            attacked.push({ target: att[0].target, tname: att[0].tname, vid: withId ? withId.vid : null, t: att[0].t, n: att.length, offs, supBefore: all.filter(x => x.sup && x.t < att[0].t).length });
+            attacked.push({ target: att[0].target, tname: att[0].tname, vid: withId ? withId.vid : null, t: att[0].t, n: att.length, offs, supBefore: all.filter(x => x.sup && x.t < att[0].t).length,
+                supIds: all.filter(x => x.sup && x.t < att[0].t).sort((x, y) => x.t - y.t).map(x => x.id) });
         }
         attacked.sort((a, b) => a.t - b.t);
         const defHtml = defenseHtml(attacked);
@@ -1370,7 +1425,7 @@
         setInterval(run, 5000);   // útoky a podpory postupně dopadají a ze seznamu mizí
     }
 
-    window.__dkOznaceni._test = { parsePlaceDefense, parseOverviewUnits, parseFlag, parseWall, defDiag };
+    window.__dkOznaceni._test = { incomingSupport, defenseHtml, defCache, setUnitCache: (o) => { unitCache = o; }, parsePlaceDefense, parseOverviewUnits, parseFlag, parseFlagFromEffects, parseWall, defDiag };
 
     function isIncomingsPage() {
         if (document.getElementById('incomings_table')) return true;
