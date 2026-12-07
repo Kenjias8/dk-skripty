@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Auto označení příchozích útoků
 // @namespace    http://tampermonkey.net/
-// @version      5.17
+// @version      5.18
 // @description  Na stránce Přehledy → Příchozí odhadne typ jednotky u příchozích útoků a ukáže odznak. Příchozí podpory nechává být (neoznačuje je ani nepočítá mezi útoky); když podpora dopadne mezi útoky vlaku šlechty, označí vlak jako chycený a u slabé podpory napíše MÁLO JEDNOTEK (i na stránce Informace o vesnici). U napadených vesnic ukáže, kolik obranných jednotek v nich stojí a jestli tam je paladin. Útoky ze stejné nepřátelské vesnice obarví stejnou barvou a ukáže přehled útočících vesnic. Hlasitý alarm při ochraně proti botům nebo odhlášení. Odznaky se ukládají podle ID příkazu (přežijí reload i půlnoc). Obnovuje jen stránku příchozích, a jen když na PC zrovna nepracuješ. Ve hře sám nic nemění; jen na tvé kliknutí na „✏️ Označit podle skriptu“ přejmenuje zaškrtnuté útoky podle odznaku.
 // @match        https://*.divokekmeny.cz/game.php*
 // @match        https://*.tribalwars.net/game.php*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '5.17';
+    const VERSION = '5.18';
     const FROM_TM = typeof GM_info !== 'undefined';   // spuštěno z Tampermonkey (jinak z rychlé volby)
     const say = (t) => { try { if (window.UI && typeof window.UI.InfoMessage === 'function') window.UI.InfoMessage(t, 3000); } catch (e) { /* nic */ } };
     // druhé spuštění na stejné stránce (dvojí kliknutí v rychlé volbě, nebo rychlá volba + Tampermonkey) nic nezdvojuje
@@ -730,7 +730,42 @@
             }
             if (any) rows++;
         }
-        return { total, rows };
+        if (rows) return { total, rows, from: 'nádvoří' };
+        // Žádný řádek s jednotkami se nenašel (jiné rozložení stránky, třeba v mobilní aplikaci):
+        // vzít řádek se součtem – poslední řádek tabulky, který má u jednotek čísla (jeden řádek, ať se nic nesčítá dvakrát).
+        let sum = null;
+        for (const tr of table.rows) {
+            if (tr === h.row) continue;
+            const t = {};
+            let any = false;
+            for (const c of h.cols) { const n = defNum(tr.cells[c.idx]); if (n) { t[c.unit] = n; any = true; } }
+            if (any) sum = t;
+        }
+        if (sum) return { total: sum, rows: 1, from: 'nádvoří (součet)' };
+        return { total, rows: 0, from: 'nádvoří', empty: true };
+    }
+    // jednotky ve vesnici z náhledu vesnice (okénko Jednotky): { spear: 120, … } nebo null, když tam okénko není
+    function parseOverviewUnits(doc) {
+        const total = {};
+        let any = false;
+        const box = doc.querySelector('#show_units') || doc;
+        for (const el of box.querySelectorAll('[data-count]')) {
+            const u = el.getAttribute('data-count');
+            if (!UNIT_NAMES[u]) continue;
+            const n = parseInt((el.textContent || '').replace(/[^\d]/g, ''), 10) || 0;
+            if (n) { total[u] = (total[u] || 0) + n; }
+            any = true;
+        }
+        if (!any) {   // starší zápis: obrázek jednotky a vedle něj tučně počet
+            for (const img of box.querySelectorAll('#show_units img')) {
+                const u = defUnitFromSrc(img.getAttribute('src') || '');
+                const cell = img.closest('td, li, div');
+                const b = cell && cell.querySelector('strong, b');
+                const n = b ? parseInt(b.textContent.replace(/[^\d]/g, ''), 10) || 0 : 0;
+                if (u && n) { total[u] = (total[u] || 0) + n; any = true; }
+            }
+        }
+        return any ? total : null;
     }
     // úroveň hradeb z údajů hry o vesnici ("buildings":{…,"wall":"20"}); null = nenašlo se
     function parseWall(html) {
@@ -769,20 +804,27 @@
             // hra u cizí vesnice vrátí nádvoří jiné (aktuální) vesnice – to by ukázalo cizí čísla
             const m = /"village":\{"id":(\d+)/.exec(html);
             if (m && m[1] !== String(vid)) return { na: 1 };
-            const res = parsePlaceDefense(new DOMParser().parseFromString(html, 'text/html'));
-            if (!res) return { na: 1 };
-            res.wall = parseWall(html);
-            res.flag = null;
-            try {   // vlajka (a hradby, kdyby chyběly) z náhledu vesnice
+            let res = parsePlaceDefense(new DOMParser().parseFromString(html, 'text/html'));
+            const wall1 = parseWall(html);
+            let flag = null, wall2 = null, ovUnits = null;
+            try {   // vlajka (a hradby / jednotky, kdyby chyběly) z náhledu vesnice
                 await wait(300);
                 const r2 = await fetch(base + 'overview', { credentials: 'include' });
                 const html2 = await r2.text();
                 const m2 = /"village":\{"id":(\d+)/.exec(html2);
                 if (!m2 || m2[1] === String(vid)) {
-                    res.flag = parseFlag(new DOMParser().parseFromString(html2, 'text/html'));
-                    if (res.wall == null) res.wall = parseWall(html2);
+                    const doc2 = new DOMParser().parseFromString(html2, 'text/html');
+                    flag = parseFlag(doc2);
+                    wall2 = parseWall(html2);
+                    ovUnits = parseOverviewUnits(doc2);
                 }
             } catch (e) { /* vlajka zůstane neznámá */ }
+            // nádvoří nic neukázalo (nebo se nedalo přečíst) → jednotky z náhledu vesnice
+            if ((!res || res.empty) && ovUnits && Object.keys(ovUnits).length) res = { total: ovUnits, rows: 1, from: 'náhled vesnice' };
+            if (!res) return { na: 1 };
+            if (res.empty && !ovUnits) res.unsure = true;   // nádvoří nic neukázalo a náhled vesnice jednotky neuvádí – nula není jistá
+            res.wall = wall1 != null ? wall1 : wall2;
+            res.flag = flag;
             return res;
         }).then(res => { defCache.set(vid, { ...res, at: Date.now() }); }, () => { defCache.set(vid, { err: 1, at: Date.now() }); })
             .then(() => { defPending.delete(vid); rerunAll(); });
@@ -804,8 +846,9 @@
                 const pop = DEF_UNITS.reduce((s, u) => s + (c.total[u] || 0) * DEF_POP[u], 0);
                 const other = Object.entries(c.total).filter(([u]) => !DEF_UNITS.includes(u) && u !== 'knight').map(([u, n]) => `${(UNIT_NAMES[u] || u).replace(/^\S+\s/, '')} ${fmtN(n)}`).join(', ');
                 const need = a.offs * per;
-                txt = `<span title="${esc('Ve vesnici stojí (vlastní + podpory, ' + c.rows + ' řádků): ' + DEF_UNITS.map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u] || 0)).join(', ') + (other ? ' · ostatní: ' + other : '') + '. Obyvatelé: kopí, meč a luk 1, těžká kavalerie 6.')}">` +
+                txt = `<span title="${esc('Ve vesnici stojí (vlastní + podpory, ' + c.rows + ' řádků, zdroj: ' + (c.from || 'nádvoří') + '): ' + DEF_UNITS.map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u] || 0)).join(', ') + (other ? ' · ostatní: ' + other : '') + '. Obyvatelé: kopí, meč a luk 1, těžká kavalerie 6.')}">` +
                     `obrana <b>${fmtN(pop)}</b> obyv. (${DEF_UNITS.filter(u => c.total[u]).map(u => DEF_SHORT[u] + ' ' + fmtN(c.total[u])).join(' · ') || 'nic'})</span>` +
+                    (c.unsure ? ' <b style="color:#8b0000" title="Na nádvoří jsem nenašel žádné jednotky a náhled vesnice je neuvádí – nula nemusí být pravda. Klikni na 🛠 nesedí to? a pošli mi údaje.">(nejisté!)</b>' : '') +
                     (a.offs
                         ? ` · <span title="Za offku se počítá každý útok kromě špehů a šlechticů; vlak bez čističe = 1 offka (jde s 1. šlechticem). Fejk od offky rozeznat nejde.">${a.offs === 1 ? 'jde' : a.offs <= 4 ? 'jdou' : 'jde'} <b>${a.offs}</b> ${defOffWord(a.offs)} × ${defK(per)} = potřeba ${fmtN(need)}</span> → ` +
                           (pop >= need ? `<b style="${DEF_CHIP_OK}">DOST DEFU</b>` : `<b style="${DEF_CHIP_BAD}">MÁLO DEFU</b> chybí <b>${fmtN(need - pop)}</b>`)
@@ -829,7 +872,57 @@
             (attacked.length > shown.length ? ` · a dalších ${attacked.length - shown.length} vesnic` : '') +
             (!auto ? ` · <a href="#" data-dkdef>načíst obranu (${Math.min(attacked.length, DEF_SHOW_MAX)} vesnic)</a>` : '') +
             (oldest ? ` · <span style="color:#6b5a3a">stav před ${Math.floor(oldest / 60000)} min</span> <a href="#" data-dkdefre title="Načíst znovu">↻</a>` : '') +
-            ` · <a href="#" data-dkdefset title="Kolik obyvatel obrany počítat na jednu offku – klikni a změň">${defK(per)} obyv. na offku ✎</a>`;
+            ` · <a href="#" data-dkdefset title="Kolik obyvatel obrany počítat na jednu offku – klikni a změň">${defK(per)} obyv. na offku ✎</a>` +
+            (attacked.some(a => a.vid) ? ` · <a href="#" data-dkdefdiag="${attacked.find(a => a.vid).vid}" title="Když obrana, hradby nebo vlajka nesedí: vypíše údaje o stránkách hry, které mi pošli">🛠 nesedí to?</a>` : '');
+    }
+    // Údaje pro opravu: co hra vrací na Nádvoří → Jednotky a v náhledu vesnice (bez jmen a souřadnic cizích hráčů)
+    async function defDiag(vid) {
+        const gd = window.game_data || {};
+        const t = new URLSearchParams(location.search).get('t');
+        const base = `/game.php?${t ? 't=' + encodeURIComponent(t) + '&' : ''}village=${vid}&screen=`;
+        const cut = (x, n) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+        const out = ['DK-Označení ' + VERSION + ' · zařízení: ' + (gd.device || '?') + ' · mobilní: ' + (window.mobile ? 'ano' : 'ne') + ' · rychlá volba: ' + (FROM_TM ? 'ne' : 'ano') + ' · vesnice ' + vid];
+        try {
+            const html = await (await fetch(base + 'place&mode=units', { credentials: 'include' })).text();
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            const m = /"village":\{"id":(\d+)/.exec(html);
+            out.push('NÁDVOŘÍ: délka ' + html.length + ' · vesnice na stránce ' + (m ? m[1] : '?') + ' · #units_home ' + (doc.querySelector('#units_home') ? 'ano' : 'ne') + ' · hradby ' + parseWall(html));
+            out.push(' nadpisy: ' + [...doc.querySelectorAll('h2, h3, h4')].slice(0, 12).map(h => cut(h.textContent, 25)).join(' | '));
+            const res = parsePlaceDefense(doc);
+            out.push(' přečteno: ' + (res ? JSON.stringify(res) : 'nic'));
+            let k = 0;
+            for (const tb of doc.querySelectorAll('table')) {
+                const hd = defFindUnitHeader(tb);
+                if (!hd || tb.querySelector('table')) continue;
+                if (++k > 3) break;
+                out.push(' tabulka ' + k + ': id=' + (tb.id || '-') + ' třída=' + (tb.className || '-') + ' řádků=' + tb.rows.length + ' sloupce=' + hd.cols.map(c => c.idx + ':' + c.unit).join(','));
+                [...tb.rows].slice(0, 7).forEach((tr, i) => out.push('  ř' + i + ': ' + [...tr.cells].slice(0, 16).map((c, j) => c.tagName[1] + (j === 0 ? '[' + (c.textContent.trim() ? 'text' : (c.querySelector('img') ? 'obr' : 'prázdné')) + ']' : '=' + cut(c.textContent, 7))).join(' ')));
+            }
+            if (!k) out.push(' žádná tabulka s obrázky jednotek · id na stránce: ' + [...doc.querySelectorAll('#content_value [id]')].slice(0, 25).map(e => e.id).join(', '));
+        } catch (e) { out.push('NÁDVOŘÍ: chyba ' + e.message); }
+        try {
+            const html = await (await fetch(base + 'overview', { credentials: 'include' })).text();
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            const m = /"village":\{"id":(\d+)/.exec(html);
+            out.push('NÁHLED: délka ' + html.length + ' · vesnice na stránce ' + (m ? m[1] : '?') + ' · hradby ' + parseWall(html));
+            out.push(' jednotky: ' + JSON.stringify(parseOverviewUnits(doc)) + ' · [data-count] ' + doc.querySelectorAll('[data-count]').length + ' · #show_units ' + (doc.querySelector('#show_units') ? 'ano' : 'ne'));
+            const fl = [...doc.querySelectorAll('[id]')].filter(e => /flag/i.test(e.id));
+            out.push(' vlajka: přečteno ' + JSON.stringify(parseFlag(doc)) + ' · prvky: ' + (fl.length ? fl.slice(0, 4).map(e => '#' + e.id + ' „' + cut(e.textContent, 90) + '“ obr: ' + [...e.querySelectorAll('img')].slice(0, 3).map(i => (i.getAttribute('src') || '').split('/').slice(-2).join('/')).join(',')).join(' || ') : 'žádný prvek s „flag“ v id'));
+            out.push(' okénka: ' + [...doc.querySelectorAll('[id^="show_"], .widget[id], .vis.widget')].slice(0, 30).map(e => e.id || e.className).join(', '));
+        } catch (e) { out.push('NÁHLED: chyba ' + e.message); }
+        return out.join('\n');
+    }
+    function showDiag(text) {
+        let box = document.getElementById('dk-diag');
+        if (box) box.remove();
+        box = document.createElement('div');
+        box.id = 'dk-diag';
+        box.style.cssText = 'position:fixed;left:8px;right:8px;top:60px;z-index:100000;background:#f4e4bc;border:2px solid #7d510f;border-radius:6px;padding:8px;font:12px Verdana,Arial,sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
+        box.innerHTML = '<b>Údaje pro opravu</b> – celé to zkopíruj a pošli mi: <button type="button" style="float:right">✖ zavřít</button><textarea readonly style="width:100%;height:220px;margin-top:6px;font:11px monospace;box-sizing:border-box"></textarea>';
+        box.querySelector('textarea').value = text;
+        box.querySelector('button').onclick = () => box.remove();
+        document.body.appendChild(box);
+        try { const ta = box.querySelector('textarea'); ta.focus(); ta.select(); } catch (e) { /* nic */ }
     }
 
     function markSnipes(table, cols, fixed) {
@@ -949,6 +1042,8 @@
             if (ld) ld.onclick = (e) => { e.preventDefault(); defManual = true; rerunAll(); };
             const re = box.querySelector('[data-dkdefre]');
             if (re) re.onclick = (e) => { e.preventDefault(); defCache.clear(); defManual = true; rerunAll(); };
+            const dg = box.querySelector('[data-dkdefdiag]');
+            if (dg) dg.onclick = async (e) => { e.preventDefault(); dg.textContent = '🛠 načítám…'; let txt; try { txt = await defDiag(dg.dataset.dkdefdiag); } catch (err) { txt = 'chyba: ' + err.message; } dg.textContent = '🛠 nesedí to?'; showDiag(txt); };
             const st = box.querySelector('[data-dkdefset]');
             if (st) st.onclick = (e) => {
                 e.preventDefault();
@@ -1275,6 +1370,8 @@
         setInterval(run, 5000);   // útoky a podpory postupně dopadají a ze seznamu mizí
     }
 
+    window.__dkOznaceni._test = { parsePlaceDefense, parseOverviewUnits, parseFlag, parseWall, defDiag };
+
     function isIncomingsPage() {
         if (document.getElementById('incomings_table')) return true;
         const qs = new URLSearchParams(location.search);
@@ -1320,7 +1417,7 @@
         new MutationObserver(muts => {
             const relevant = muts.some(m => {
                 const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-                return t && !t.closest('#dk-countdown, .dk-badge, .dk-origin, #dk-origins, #dk-labelbtn, .dk-snipe, #dk-snipes') &&
+                return t && !t.closest('#dk-countdown, .dk-badge, .dk-origin, #dk-origins, #dk-labelbtn, .dk-snipe, #dk-snipes, #dk-diag') &&
                     ![...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.id === 'dk-origins' || n.id === 'dk-snipes' || n.classList.contains('dk-origin') || n.classList.contains('dk-badge') || n.classList.contains('dk-snipe')));
             });
             if (!relevant || queued) return;
