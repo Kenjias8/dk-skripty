@@ -3,6 +3,7 @@
 //   javascript:$.getScript('https://kenjias8.github.io/dk-skripty/suroviny.js');void(0);
 // Každé kliknutí na „Poslat další“ = jedno odeslání z jedné vesnice.
 // Verze se skupinami (5.12.2026): řádek „Posílat ze skupin“ určuje, ze kterých vesnic se posílá.
+// Rezerva na rekrut (7.12.2026): ve vesnicích zaškrtnutých skupin zůstane zadané množství dřeva / hlíny / železa.
 
 (function () {
   'use strict';
@@ -20,6 +21,12 @@
     off: [],              // vesnice, ze kterých se NEposílá (id) – noví členové jsou tak automaticky zapnutí
     ratio: 'third',       // third = 1/3 každé suroviny, coin = poměr na mince (28 000 : 30 000 : 25 000)
     reserve: 0,           // kolik surovin každého druhu nechat ve zdrojové vesnici
+    recOn: true,          // rezerva na rekrut zapnutá (platí jen ve vesnicích zaškrtnutých skupin)
+    recWood: 20000,       // … kolik tam nechat dřeva
+    recStone: 15000,      // … hlíny
+    recIron: 20000,       // … železa
+    recGroups: [],        // skupiny ze hry, kde se rekrutuje (id)
+    recAll: false,        // rezerva na rekrut ve všech vesnicích
     cap: 1000,            // nosnost jednoho obchodníka
     redistribute: false,  // když jedné suroviny chybí, dorovnat ostatními
     noOverflow: true,     // nepřeplnit sklad cílové vesnice (jen vlastní cíl)
@@ -146,8 +153,9 @@
       return null;
     }
     // dotáhne vesnice zaškrtnutých skupin, které ještě nejsou načtené
+    let extra = () => [];   // další skupiny, jejichž vesnice je potřeba znát (rezerva na rekrut)
     async function ensure(onProgress) {
-      const want = sel().filter(id => !sets.get(id));
+      const want = [...new Set([...sel(), ...extra()])].filter(id => !sets.get(id));
       if (!want.length) return;
       const st = { touched: false, orig: null };
       loading++;
@@ -216,7 +224,13 @@
         cb.onchange = () => { const s = new Set(sel()); if (cb.checked) s.add(+cb.dataset.sgid); else s.delete(+cb.dataset.sgid); cfg.srcGroups = [...s]; saveCfg(); changed(); };
       });
     }
-    return { load, allowed, blocked, render, get active() { return sel().length > 0; }, _sets: sets };
+    return { load, allowed, blocked, render, get active() { return sel().length > 0; }, _sets: sets,
+      ensure, groups: () => list, note: () => note, isLoading: () => loading > 0,
+      setExtra(fn) { extra = fn; },
+      // je vesnice ve skupině? true / false; null = vesnice skupiny se (ještě) nepodařilo načíst
+      member(gid, vid) { const st = sets.get(gid); return st ? st.has(+vid) : null; },
+      size(gid) { const st = sets.get(gid); return st ? st.size : null; },
+      failed(gid) { return sets.has(gid) && !sets.get(gid); } };
   })();
 
 
@@ -484,8 +498,9 @@
         if (sent.has(v.id)) { row.done = true; return row; }
         const cap = (v.merchants || 0) * cfg.cap;
         if (!cap) { row.note = 'žádní volní obchodníci'; return row; }
-        const avail = {};
-        for (const r of RES) avail[r] = Math.max(0, (v[r] || 0) - cfg.reserve);
+        const avail = {}, keep = reserveOf(v);
+        row.rec = recApplies(v.id);   // ve vesnici zůstává rezerva na rekrut
+        for (const r of RES) avail[r] = Math.max(0, (v[r] || 0) - keep[r]);
         // rozdělení kapacity podle poměru
         const s = {};
         for (const r of RES) s[r] = Math.min(Math.floor(cap * ratio[r] / R), avail[r], free[r]);
@@ -593,6 +608,59 @@
     });
   }
 
+  // ================= REZERVA NA REKRUT =================
+  // Ve vesnicích zaškrtnutých skupin (kde se rekrutuje) zůstane zadané množství dřeva / hlíny / železa.
+  // Ostatní vesnice posílají jako dřív (platí pro ně jen obecné „Nechat ve vesnici“).
+  const recIds = () => (Array.isArray(cfg.recGroups) ? cfg.recGroups : []).map(Number).filter(id => id > 0);
+  srcGroups.setExtra(() => (cfg.recOn !== false && !cfg.recAll ? recIds() : []));
+  const recAmount = () => ({ wood: Math.max(0, +cfg.recWood || 0), stone: Math.max(0, +cfg.recStone || 0), iron: Math.max(0, +cfg.recIron || 0) });
+  // platí pro vesnici rezerva na rekrut? Když se vesnice skupiny nepodařilo načíst, radši ano (nic se z rekrutu neodveze omylem).
+  function recApplies(vid) {
+    if (cfg.recOn === false) return false;
+    if (cfg.recAll) return true;
+    const ids = recIds();
+    if (!ids.length) return false;
+    let unknown = false;
+    for (const g of ids) { const m = srcGroups.member(g, vid); if (m === true) return true; if (m === null) unknown = true; }
+    return unknown;
+  }
+  // kolik které suroviny ve vesnici zůstane
+  function reserveOf(v) {
+    const base = Math.max(0, +cfg.reserve || 0), out = { wood: base, stone: base, iron: base };
+    if (recApplies(v.id)) { const a = recAmount(); for (const r of RES) out[r] = Math.max(base, a[r]); }
+    return out;
+  }
+  function renderRec() {
+    const el = ui && ui.q('[data-recrow]');
+    if (!el) return;
+    if (!villages.length) { el.innerHTML = ''; return; }
+    const on = cfg.recOn !== false, ids = new Set(recIds()), list = srcGroups.groups();
+    const bad = on && !cfg.recAll ? [...ids].filter(g => srcGroups.failed(g)) : [];
+    const pending = on && !cfg.recAll && [...ids].some(g => srcGroups.member(g, 0) === null && !srcGroups.failed(g));
+    const n = on ? villages.filter(v => recApplies(v.id)).length : 0;
+    const num = (key, title) => `<input type="number" data-rec="${key}" min="0" step="1000" value="${Math.max(0, +cfg[key] || 0)}" style="width:76px" title="${title}"${on ? '' : ' disabled'}>`;
+    el.innerHTML = `<label style="white-space:nowrap" title="Ve vesnicích zaškrtnutých skupin zůstane tolik surovin na rekrut – pošle se z nich jen to, co mají navíc. Ostatní vesnice posílají jako dřív."><input type="checkbox" data-recon${on ? ' checked' : ''}> <b>🪖 Nechat na rekrut:</b></label> ` +
+      `<span style="white-space:nowrap">dřevo ${num('recWood', 'Kolik dřeva nechat')}</span> <span style="white-space:nowrap">hlína ${num('recStone', 'Kolik hlíny nechat')}</span> <span style="white-space:nowrap">železo ${num('recIron', 'Kolik železa nechat')}</span> ` +
+      (!on ? '<span class="o">vypnuto</span>' :
+        '<span class="o">ve skupinách:</span> ' +
+        `<label style="white-space:nowrap"><input type="checkbox" data-recall${cfg.recAll ? ' checked' : ''}> všechny vesnice</label> ` +
+        list.map(g => `<label style="white-space:nowrap"><input type="checkbox" data-recg="${g.id}"${ids.has(g.id) ? ' checked' : ''}${cfg.recAll ? ' disabled' : ''}> ${esc(g.name)}${ids.has(g.id) && !cfg.recAll && srcGroups.size(g.id) != null ? ' <span class="o">(' + srcGroups.size(g.id) + ')</span>' : ''}</label>`).join(' ') +
+        (!list.length && !cfg.recAll ? ` <span class="o">${esc(srcGroups.note() || 'žádné skupiny')}</span>` : '') +
+        (cfg.recAll ? ` <span class="o">→ rezerva platí ve všech ${villages.length} vesnicích</span>`
+          : !ids.size ? ' <span class="o">→ zaškrtni skupinu, kde se rekrutuje (zatím neplatí nikde)</span>'
+          : srcGroups.isLoading() || pending ? ' <span class="o">načítám vesnice skupiny…</span>'
+          : bad.length ? ` <b style="color:#8b0000">⛔ Vesnice skupiny se nepodařilo načíst – pro jistotu se rezerva nechává ve všech vesnicích. Zkus načíst znovu.</b>`
+          : ` <span class="o">→ rezerva platí v ${n} z ${villages.length} vesnic</span>`));
+    const again = async () => { render(); try { await srcGroups.ensure(); } catch (e) { /* nic */ } render(); };
+    el.querySelector('[data-recon]').onchange = (e) => { cfg.recOn = e.target.checked; saveCfg(); again(); };
+    el.querySelectorAll('[data-rec]').forEach(inp => { inp.onchange = () => { cfg[inp.dataset.rec] = Math.max(0, Math.round(Number(inp.value) || 0)); saveCfg(); render(); }; });
+    const all = el.querySelector('[data-recall]');
+    if (all) all.onchange = () => { cfg.recAll = all.checked; saveCfg(); again(); };
+    el.querySelectorAll('[data-recg]').forEach(cb => {
+      cb.onchange = () => { const st = new Set(recIds()); if (cb.checked) st.add(+cb.dataset.recg); else st.delete(+cb.dataset.recg); cfg.recGroups = [...st]; saveCfg(); again(); };
+    });
+  }
+
   // ================= UI =================
   function injectStyles() {
     const st = document.createElement('style');
@@ -687,6 +755,7 @@
           <button type="button" class="btn" data-none>✖ žádná</button>
         </div>
 <div data-sgrow style="display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;margin-bottom:8px"></div>
+        <div data-recrow style="display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;margin-bottom:8px"></div>
         <div class="sum" data-sum>Klikni na „Načíst vesnice“.</div>
         <div data-list></div>
       </div>
@@ -754,6 +823,10 @@
     try {
       await loadVillages(setStatus);
       await srcGroups.load(villages, setStatus);
+      if (srcGroups.groups().length) {   // skupiny pro rekrut, které už ve hře nejsou, zahodit
+        const keep = recIds().filter(id => srcGroups.groups().some(g => g.id === id));
+        if (keep.length !== recIds().length) { cfg.recGroups = keep; saveCfg(); }
+      }
       if (cfg.targetCoord) { try { await loadWorld(); } catch (e) { /* nic */ } }
       clearSent();
       setStatus(`Načteno ${villages.length} vesnic.`);
@@ -769,6 +842,7 @@
   function render() {
     if (!ui) return;
     srcGroups.render(ui.q('[data-sgrow]'), render);
+    renderRec();
     // výběr cíle
     const sel = ui.q('[data-target]');
     sel.innerHTML = '<option value="0">– vyber svoji vesnici –</option>' + villages
@@ -812,7 +886,7 @@
           : `<span class="o">${esc(r.done ? (st && st.startsWith('err') ? st.slice(4) : '–') : (r.note || '–'))}</span>`;
         return `<tr class="${cls}" data-i="${i}">
           <td><input type="checkbox" data-src="${r.v.id}"${r.on ? ' checked' : ''}></td>
-          <td data-l="Vesnice">${esc(r.v.name)} <span class="o">(${r.v.x}|${r.v.y})</span></td>
+          <td data-l="Vesnice">${esc(r.v.name)} <span class="o">(${r.v.x}|${r.v.y})</span>${r.rec ? ' <span title="Ve vesnici zůstává rezerva na rekrut">🪖</span>' : ''}</td>
           <td class="n" data-l="Vzdálenost">${r.d.toFixed(1)}</td>
           <td class="n" data-l="Má">${fmt(r.v.wood)} / ${fmt(r.v.stone)} / ${fmt(r.v.iron)}</td>
           <td class="n" data-l="Obchodníci">${r.v.merchants ?? '?'}${r.v.merchantsAll ? '/' + r.v.merchantsAll : ''}</td>
