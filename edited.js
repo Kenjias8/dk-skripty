@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Auto označení příchozích útoků
 // @namespace    http://tampermonkey.net/
-// @version      5.20
+// @version      5.22
 // @description  Na stránce Přehledy → Příchozí odhadne typ jednotky u příchozích útoků a ukáže odznak. Příchozí podpory nechává být (neoznačuje je ani nepočítá mezi útoky); když podpora dopadne mezi útoky vlaku šlechty, označí vlak jako chycený a u slabé podpory napíše MÁLO JEDNOTEK (i na stránce Informace o vesnici). U napadených vesnic ukáže, kolik obranných jednotek v nich stojí a jestli tam je paladin. Útoky ze stejné nepřátelské vesnice obarví stejnou barvou a ukáže přehled útočících vesnic. Hlasitý alarm při ochraně proti botům nebo odhlášení. Odznaky se ukládají podle ID příkazu (přežijí reload i půlnoc). Obnovuje jen stránku příchozích, a jen když na PC zrovna nepracuješ. Ve hře sám nic nemění; jen na tvé kliknutí na „✏️ Označit podle skriptu“ přejmenuje zaškrtnuté útoky podle odznaku.
 // @match        https://*.divokekmeny.cz/game.php*
 // @match        https://*.tribalwars.net/game.php*
@@ -18,7 +18,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '5.20';
+    const VERSION = '5.22';
     const FROM_TM = typeof GM_info !== 'undefined';   // spuštěno z Tampermonkey (jinak z rychlé volby)
     const say = (t) => { try { if (window.UI && typeof window.UI.InfoMessage === 'function') window.UI.InfoMessage(t, 3000); } catch (e) { /* nic */ } };
     // druhé spuštění na stejné stránce (dvojí kliknutí v rychlé volbě, nebo rychlá volba + Tampermonkey) nic nezdvojuje
@@ -666,6 +666,12 @@
     const defPending = new Set();
     let defChain = Promise.resolve();
     let defManual = false;
+    // 5.22: obrana ve vesnicích se sama nenačítá – jen na kliknutí (jde přepnout zpět na „načítat samo“)
+    const DEF_AUTO_KEY = 'dk_def_auto';
+    const DEF_ONCE_MS = 90 * 1000;      // po kliknutí na „načíst“ se tak dlouho dotahují i jednotky podpor na cestě
+    let defOnceUntil = 0;
+    const defAutoOn = () => { try { return localStorage.getItem(DEF_AUTO_KEY) === '1'; } catch (e) { return false; } };
+    const defAutoSet = (on) => { try { if (on) localStorage.setItem(DEF_AUTO_KEY, '1'); else localStorage.removeItem(DEF_AUTO_KEY); } catch (e) { /* nic */ } };
 
     function defPerOff() {
         let n = 0;
@@ -872,8 +878,13 @@
     // attacked = [{ target, tname, vid, n, offs, supBefore }] seřazené podle prvního útoku
     function defenseHtml(attacked) {
         if (!attacked.length) return '';
-        const auto = defManual || attacked.length <= DEF_AUTO_MAX;
+        const autoOn = defAutoOn();
+        const auto = autoOn ? (defManual || attacked.length <= DEF_AUTO_MAX) : Date.now() < defOnceUntil;
         const shown = attacked.slice(0, DEF_SHOW_MAX);
+        const autoLink = ` · <a href="#" data-dkdefauto title="${autoOn ? 'Teď se obrana napadených vesnic načítá sama. Klikni a bude se načítat jen na tvoje kliknutí.' : 'Teď se obrana načítá jen na tvoje kliknutí. Klikni a bude se načítat sama (do ' + DEF_AUTO_MAX + ' napadených vesnic).'}">načítat samo: <b>${autoOn ? 'ANO' : 'NE'}</b></a>`;
+        // vypnuté samo-načítání a nic načteného → jen krátký řádek s odkazem
+        if (!autoOn && !auto && !shown.some(a => a.vid && (defCache.has(a.vid) || defPending.has(a.vid))))
+            return `🧱 <b>Obrana ve vesnicích:</b> <a href="#" data-dkdef title="Načte, co teď stojí v napadených vesnicích (obrana, hradby, vlajka, paladin) a co dopadne v podporách před 1. útokem.">načíst (${shown.length} ${shown.length === 1 ? 'vesnice' : 'vesnic'})</a>` + autoLink;
         const per = defPerOff();
         const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
         let oldest = 0;
@@ -924,7 +935,7 @@
             (attacked.length > shown.length ? ` · a dalších ${attacked.length - shown.length} vesnic` : '') +
             (!auto ? ` · <a href="#" data-dkdef>načíst obranu (${Math.min(attacked.length, DEF_SHOW_MAX)} vesnic)</a>` : '') +
             (oldest ? ` · <span style="color:#6b5a3a">stav před ${Math.floor(oldest / 60000)} min</span> <a href="#" data-dkdefre title="Načíst znovu">↻</a>` : '') +
-            ` · <a href="#" data-dkdefset title="Kolik obyvatel obrany počítat na jednu offku – klikni a změň">${defK(per)} obyv. na offku ✎</a>` +
+            ` · <a href="#" data-dkdefset title="Kolik obyvatel obrany počítat na jednu offku – klikni a změň">${defK(per)} obyv. na offku ✎</a>` + autoLink +
             (attacked.some(a => a.vid) ? ` · <a href="#" data-dkdefdiag="${attacked.find(a => a.vid).vid}" title="Když obrana, hradby nebo vlajka nesedí: vypíše údaje o stránkách hry, které mi pošli">🛠 nesedí to?</a>` : '');
     }
     // Údaje pro opravu: co hra vrací na Nádvoří → Jednotky a v náhledu vesnice (bez jmen a souřadnic cizích hráčů)
@@ -1005,8 +1016,13 @@
             }
             // špeh jen když je to jisté – „≥ Špeh“ znamená „špeh nebo cokoli pomalejšího“, tedy klidně offka
             const spy = !sup && !noble && !/≥/.test(row.cells[0].textContent) && (/špeh/i.test(badge ? badge.textContent : '') || detectFromGame(row.cells[0]) === 'spy');
-            list.push({ row, target, vid, tname: fixed ? fixed.tname : tc.textContent.split('(')[0].trim(), t, sup, noble, spy, id: cid ? cid.slice(1) : null, spec: null });
+            list.push({ row, target, vid, tname: fixed ? fixed.tname : tc.textContent.split('(')[0].trim(), t, sup, noble, spy, id: cid ? cid.slice(1) : null, spec: null,
+                rem, arrTxt: ai >= 0 && row.cells[ai] ? row.cells[ai].textContent.replace(/\s+/g, ' ').trim().replace(/:(\d{3})$/, '') : '',
+                from: cols && cols.origin >= 0 && row.cells[cols.origin] ? rowCoords(row.cells[cols.origin]) : null,
+                player: cols && cols.player >= 0 && row.cells[cols.player] ? row.cells[cols.player].textContent.replace(/\s+/g, ' ').trim() : '' });
         }
+
+        if (!fixed) tgNobles(list.filter(x => x.noble && (x.rem == null || x.rem > 0)));   // nový útok se šlechtou → zpráva na Telegram (každý příkaz jednou)
 
         // vlny se šlechtou podle cíle
         const byT = new Map();
@@ -1094,9 +1110,11 @@
         if (box.dataset.sig !== html) {
             box.dataset.sig = html; box.innerHTML = html;
             const ld = box.querySelector('[data-dkdef]');
-            if (ld) ld.onclick = (e) => { e.preventDefault(); defManual = true; rerunAll(); };
+            if (ld) ld.onclick = (e) => { e.preventDefault(); defManual = true; defOnceUntil = Date.now() + DEF_ONCE_MS; rerunAll(); };
             const re = box.querySelector('[data-dkdefre]');
-            if (re) re.onclick = (e) => { e.preventDefault(); defCache.clear(); defManual = true; rerunAll(); };
+            if (re) re.onclick = (e) => { e.preventDefault(); defCache.clear(); defManual = true; defOnceUntil = Date.now() + DEF_ONCE_MS; rerunAll(); };
+            const au = box.querySelector('[data-dkdefauto]');
+            if (au) au.onclick = (e) => { e.preventDefault(); const on = !defAutoOn(); defAutoSet(on); defManual = false; defOnceUntil = 0; rerunAll(); };
             const dg = box.querySelector('[data-dkdefdiag]');
             if (dg) dg.onclick = async (e) => { e.preventDefault(); dg.textContent = '🛠 načítám…'; let txt; try { txt = await defDiag(dg.dataset.dkdefdiag); } catch (err) { txt = 'chyba: ' + err.message; } dg.textContent = '🛠 nesedí to?'; showDiag(txt); };
             const st = box.querySelector('[data-dkdefset]');
@@ -1186,7 +1204,7 @@
         window.addEventListener(ev, () => { lastActivity = Date.now(); }, { passive: true, capture: true }));
 
     let nextRefreshAt = Date.now() + REFRESH_INTERVAL_MS;
-    let statusEl = null, statusText = null, armBtn = null, muteBtn = null;
+    let statusEl = null, statusText = null, armBtn = null, muteBtn = null, tgBtn = null;
     let refreshing = false;
     let failCount = 0;
 
@@ -1194,6 +1212,113 @@
         const a = document.activeElement;
         const typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable);
         return typing || Date.now() - lastActivity < IDLE_BEFORE_REFRESH_MS;
+    }
+
+    // ============================================================
+    //  TELEGRAM – zpráva na telefon (ochrana proti botům / odhlášení, nový útok se šlechtou)
+    // ============================================================
+    // Skript jen POSÍLÁ ZPRÁVU tvému vlastnímu botovi; ve hře nic nedělá. Funguje, dokud je stránka Příchozí otevřená.
+    // Nastavení (token bota a chat ID) je uložené jen v tomhle prohlížeči.
+    const TG_KEY = 'dk_telegram', TG_SEEN_KEY = 'dk_telegram_seen_' + ((window.game_data && window.game_data.world) || location.host);
+    const TG_SEEN_TTL = 4 * 24 * 3600 * 1000;
+    const TG_ALARM_GAP = 10 * 60 * 1000;      // stejné varování nejdřív za 10 minut znovu
+    const tgCfg = () => { let c = {}; try { c = JSON.parse(localStorage.getItem(TG_KEY)) || {}; } catch (e) { /* nic */ } return { token: String(c.token || '').trim(), chat: String(c.chat || '').trim(), bot: c.bot !== false, noble: c.noble !== false }; };
+    const tgSave = (c) => { try { localStorage.setItem(TG_KEY, JSON.stringify(c)); } catch (e) { /* nic */ } };
+    const tgReady = () => { const c = tgCfg(); return !!(c.token && c.chat); };
+    const tgWho = () => { const gd = window.game_data || {}; return (gd.world || location.host.split('.')[0]) + (gd.player && gd.player.name ? ' · ' + gd.player.name : ''); };
+    // pošle zprávu; vrací { ok, error } (error = text chyby od Telegramu nebo z prohlížeče)
+    async function tgSend(text, cfg) {
+        const c = cfg || tgCfg();
+        if (!c.token || !c.chat) return { ok: false, error: 'chybí token nebo chat ID' };
+        const url = 'https://api.telegram.org/bot' + encodeURIComponent(c.token).replace(/%3A/gi, ':') + '/sendMessage';
+        const body = new URLSearchParams({ chat_id: c.chat, text: String(text).slice(0, 3900), disable_web_page_preview: 'true' });
+        try {
+            const r = await fetch(url, { method: 'POST', body });
+            const j = await r.json();
+            return j && j.ok ? { ok: true } : { ok: false, error: (j && j.description) || ('HTTP ' + r.status) };
+        } catch (e) {
+            // prohlížeč odpověď nepustil → náhradní cesta bez čtení odpovědi (zpráva většinou dojde i tak)
+            try { new Image().src = url + '?' + body.toString(); } catch (e2) { /* nic */ }
+            return { ok: false, maybe: true, error: 'prohlížeč nepustil odpověď (' + e.message + ') – zkusil jsem to náhradní cestou, podívej se do Telegramu' };
+        }
+    }
+    // chat ID z poslední zprávy, kterou jsi botovi napsal
+    async function tgFindChat(token) {
+        const r = await fetch('https://api.telegram.org/bot' + encodeURIComponent(token).replace(/%3A/gi, ':') + '/getUpdates');
+        const j = await r.json();
+        if (!j.ok) throw new Error(j.description || 'Telegram vrátil chybu');
+        const m = (j.result || []).map(u => u.message || u.edited_message || u.channel_post || (u.my_chat_member && { chat: u.my_chat_member.chat })).filter(x => x && x.chat);
+        if (!m.length) throw new Error('bot zatím nedostal žádnou zprávu – napiš mu v Telegramu cokoli (třeba /start) a zkus to znovu');
+        return String(m[m.length - 1].chat.id);
+    }
+    // varování (ochrana proti botům / odhlášení) – jednou za čas, ne při každém obnovení
+    let tgLastAlarm = { text: '', at: 0 };
+    function tgAlarm(reason) {
+        const c = tgCfg();
+        if (!c.bot || !c.token || !c.chat) return;
+        const now = Date.now();
+        if (tgLastAlarm.text === reason && now - tgLastAlarm.at < TG_ALARM_GAP) return;
+        tgLastAlarm = { text: reason, at: now };
+        tgSend('⚠️ DK ' + tgWho() + '\n' + reason + '\nDokud to nevyřešíš, příchozí útoky se neobnovují.');
+    }
+    // nové útoky se šlechtou – každý příkaz se hlásí jen jednou
+    const tgDate = (ms) => { const d = new Date(ms), p = (n) => String(n).padStart(2, '0'); return d.getDate() + '.' + (d.getMonth() + 1) + '. ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()); };
+    const tgIn = (ms) => { const sx = Math.max(0, Math.round(ms / 1000)); return Math.floor(sx / 3600) + ':' + String(Math.floor(sx / 60) % 60).padStart(2, '0') + ':' + String(sx % 60).padStart(2, '0'); };
+    function tgNobles(nobles) {
+        const c = tgCfg();
+        if (!c.noble || !c.token || !c.chat || !nobles.length) return [];
+        let seen = {};
+        try { seen = JSON.parse(localStorage.getItem(TG_SEEN_KEY)) || {}; } catch (e) { /* nic */ }
+        const now = Date.now();
+        for (const k of Object.keys(seen)) if (now - seen[k] > TG_SEEN_TTL) delete seen[k];
+        const fresh = nobles.filter(x => x.id && !seen[x.id]).sort((a, b) => a.t - b.t);
+        if (!fresh.length) return [];
+        for (const x of fresh) seen[x.id] = now;
+        try { localStorage.setItem(TG_SEEN_KEY, JSON.stringify(seen)); } catch (e) { /* nic */ }
+        // čas dopadu se bere tak, jak ho ukazuje hra (serverový čas), a „za jak dlouho“ ze sloupce Příchod za
+        const line = (x) => '• ' + (x.tname || 'vesnice') + ' (' + x.target + ')' + (x.player || x.from ? ' ← ' + [x.player, x.from ? '(' + x.from + ')' : ''].filter(Boolean).join(' ') : '') +
+            '\n   dopad ' + (x.arrTxt || tgDate(x.t)) + (x.rem != null ? ' (za ' + tgIn(x.rem) + ')' : '');
+        const text = '👑 ŠLECHTA – DK ' + tgWho() + '\n' + (fresh.length > 1 ? 'Nových útoků se šlechtou: ' + fresh.length + '\n' : '') +
+            fresh.slice(0, 12).map(line).join('\n') + (fresh.length > 12 ? '\n… a dalších ' + (fresh.length - 12) : '');
+        tgSend(text);
+        return fresh;
+    }
+    // okénko s nastavením
+    function tgPanel() {
+        let box = document.getElementById('dk-tg');
+        if (box) { box.remove(); return; }
+        const c = tgCfg(), escA = (x) => String(x).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+        box = document.createElement('div');
+        box.id = 'dk-tg';
+        box.style.cssText = 'position:fixed;right:10px;bottom:46px;z-index:100000;width:min(430px,calc(100vw - 20px));background:#f4e4bc;color:#000;border:2px solid #7d510f;border-radius:6px;padding:8px 10px;font:12px Verdana,Arial,sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
+        box.innerHTML = '<b>📨 Zprávy na Telegram</b> <button type="button" data-x style="float:right">✖</button>' +
+            '<div style="margin:6px 0;font-size:11px;color:#5a4a2a">1) V Telegramu napiš <b>@BotFather</b> → <b>/newbot</b> → dostaneš token. 2) Svému novému botovi napiš cokoli (třeba /start). 3) Vlož token sem a klikni na „Zjistit chat ID“.</div>' +
+            '<div style="display:grid;grid-template-columns:auto 1fr;gap:5px 8px;align-items:center">' +
+            '<label>Token bota</label><input type="password" data-token autocomplete="off" value="' + escA(c.token) + '" placeholder="123456789:AA…">' +
+            '<label>Chat ID</label><span style="display:flex;gap:6px"><input type="text" data-chat style="flex:1;min-width:0" value="' + escA(c.chat) + '"><button type="button" data-find>Zjistit chat ID</button></span></div>' +
+            '<div style="margin:7px 0;display:flex;flex-direction:column;gap:3px">' +
+            '<label><input type="checkbox" data-bot' + (c.bot ? ' checked' : '') + '> ochrana proti botům / odhlášení</label>' +
+            '<label><input type="checkbox" data-noble' + (c.noble ? ' checked' : '') + '> nový útok se šlechtou</label></div>' +
+            '<button type="button" data-save><b>Uložit</b></button> <button type="button" data-test>Uložit a poslat zkoušku</button>' +
+            '<div data-msg style="margin-top:6px;min-height:14px"></div>' +
+            '<div style="margin-top:4px;font-size:11px;color:#5a4a2a">Zprávy chodí, jen dokud je tahle stránka otevřená. Token je uložený jen v tomhle prohlížeči – použij bota, kterého máš jen na tohle.</div>';
+        document.body.appendChild(box);
+        const q = (sel) => box.querySelector(sel), msg = (t, bad) => { const m = q('[data-msg]'); m.textContent = t; m.style.color = bad ? '#8b0000' : '#1d6b1d'; };
+        const read = () => ({ token: q('[data-token]').value.trim(), chat: q('[data-chat]').value.trim(), bot: q('[data-bot]').checked, noble: q('[data-noble]').checked });
+        q('[data-x]').onclick = () => box.remove();
+        q('[data-save]').onclick = () => { tgSave(read()); msg('Uloženo.' + (tgReady() ? '' : ' Zatím chybí token nebo chat ID – zprávy se neposílají.'), !tgReady()); updateStatusButtons(); };
+        q('[data-find]').onclick = async () => {
+            const token = q('[data-token]').value.trim();
+            if (!token) { msg('Napřed vlož token bota.', true); return; }
+            msg('Hledám…');
+            try { q('[data-chat]').value = await tgFindChat(token); msg('Chat ID nalezeno – ulož to a pošli si zkoušku.'); } catch (e) { msg('Nepovedlo se: ' + e.message, true); }
+        };
+        q('[data-test]').onclick = async () => {
+            const cur = read(); tgSave(cur); updateStatusButtons();
+            msg('Posílám…');
+            const r = await tgSend('✅ DK ' + tgWho() + '\nZkouška – zprávy z označování útoků chodí.', cur);
+            msg(r.ok ? 'Odesláno – podívej se do Telegramu.' : 'Nepovedlo se: ' + r.error, !r.ok);
+        };
     }
 
     // ============================================================
@@ -1231,6 +1356,7 @@
         if (alarmReason === reason && (siren || titleTimer)) return;
         alarmReason = reason;
         console.warn('DK-Označení: ALARM – ' + reason);
+        tgAlarm(reason);
         // siréna 700–1400 Hz, opakuje se, dokud ji nevypneš nebo dokud problém nezmizí
         if (audioCtx && !siren) {
             try {
@@ -1296,7 +1422,9 @@
         armBtn.onclick = armAlarm;
         muteBtn = mkBtn('🔕 Vypnout zvuk');
         muteBtn.onclick = () => stopAlarm(true);
-        statusEl.append(statusText, armBtn, muteBtn);
+        tgBtn = mkBtn('📨');
+        tgBtn.onclick = tgPanel;
+        statusEl.append(statusText, armBtn, muteBtn, tgBtn);
         document.body.appendChild(statusEl);
         updateStatusButtons();
     }
@@ -1307,6 +1435,7 @@
         armBtn.textContent = armed ? '🔊 Test' : '🔔 Zapnout alarm';
         armBtn.title = armed ? 'Alarm je zapnutý – klik pustí krátký zkušební tón' : 'Klikni jednou před spaním – jinak prohlížeč zvuk nepustí';
         muteBtn.style.display = siren ? '' : 'none';
+        if (tgBtn) { tgBtn.textContent = tgReady() ? '📨 ✓' : '📨'; tgBtn.title = tgReady() ? 'Zprávy na Telegram jsou zapnuté (klik = nastavení)' : 'Posílat zprávy na Telegram (ochrana proti botům, šlechta) – klik = nastavení'; }
         statusEl.style.background = alarmReason ? 'rgba(160,0,0,0.95)' : 'rgba(20,0,0,0.88)';
     }
 
@@ -1425,7 +1554,7 @@
         setInterval(run, 5000);   // útoky a podpory postupně dopadají a ze seznamu mizí
     }
 
-    window.__dkOznaceni._test = { incomingSupport, defenseHtml, defCache, setUnitCache: (o) => { unitCache = o; }, parsePlaceDefense, parseOverviewUnits, parseFlag, parseFlagFromEffects, parseWall, defDiag };
+    window.__dkOznaceni._test = { tgSend, tgNobles, tgAlarm, tgCfg, tgSave, tgFindChat, tgPanel, startAlarm, incomingSupport, defenseHtml, defCache, defAutoOn, defAutoSet, defOnce: (ms) => { defOnceUntil = ms == null ? Date.now() + DEF_ONCE_MS : ms; }, setUnitCache: (o) => { unitCache = o; }, parsePlaceDefense, parseOverviewUnits, parseFlag, parseFlagFromEffects, parseWall, defDiag };
 
     function isIncomingsPage() {
         if (document.getElementById('incomings_table')) return true;
@@ -1472,7 +1601,7 @@
         new MutationObserver(muts => {
             const relevant = muts.some(m => {
                 const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-                return t && !t.closest('#dk-countdown, .dk-badge, .dk-origin, #dk-origins, #dk-labelbtn, .dk-snipe, #dk-snipes, #dk-diag') &&
+                return t && !t.closest('#dk-countdown, .dk-badge, .dk-origin, #dk-origins, #dk-labelbtn, .dk-snipe, #dk-snipes, #dk-diag, #dk-tg') &&
                     ![...m.addedNodes, ...m.removedNodes].every(n => n.nodeType === 1 && (n.id === 'dk-origins' || n.id === 'dk-snipes' || n.classList.contains('dk-origin') || n.classList.contains('dk-badge') || n.classList.contains('dk-snipe')));
             });
             if (!relevant || queued) return;
