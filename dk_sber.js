@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DK – Hromadný sběr
 // @namespace    http://tampermonkey.net/
-// @version      1.3
+// @version      1.4
 // @description  Hromadný sběr surovin: spočítá výpravy pro všechny vesnice (nebo jen pro vybranou skupinu) a pošle je na jedno kliknutí. Hlídá návrat výprav – až se vrátí, samo otevře okno, abys je poslal znovu. Funguje v Tampermonkey i z rychlé volby. Potřebuje prémiový účet (hromadný sběr).
 // @match        https://*.divokekmeny.cz/game.php*
 // @grant        none
@@ -23,7 +23,7 @@
   if (window.__dkSber && window.__dkSber.open) { if (!FROM_TM) window.__dkSber.open(); return; }
 
   // ================= NASTAVENÍ =================
-  const VERSION = '1.3';
+  const VERSION = '1.4';
   const LS_KEY = 'dkSber_' + gd.world;          // nastavení
   const ST_KEY = 'dkSber_stav_' + gd.world;     // kdy se vrátí výpravy (pro hlídání návratu)
   const UNITS_ALL = ['spear', 'sword', 'axe', 'archer', 'light', 'marcher', 'heavy', 'knight'];
@@ -882,7 +882,41 @@
     pill.title = 'Hromadný sběr – klikni pro otevření okna';
     pill.onclick = () => open(false);
     document.body.appendChild(pill);
+    window.addEventListener('resize', placePill);
   }
+  // Tlačítko vlevo dole se vyhne tlačítkům jiných skriptů (Suroviny, Balanc, Malé vesnice, hodiny…):
+  // když by některé překrývalo, sedne si nad něj. Celá okna (širší / vyšší) neřeší.
+  function placePill() {
+    if (!pill || pill.style.display === 'none') return;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const pr = pill.getBoundingClientRect();
+    if (!pr.width || !vh) return;
+    const left = 8, cands = [], seen = new Set([pill]);
+    const consider = (el) => {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return;
+      seen.add(el);
+      const cs = getComputedStyle(el);
+      if (cs.position !== 'fixed' || cs.display === 'none' || cs.visibility === 'hidden') return;
+      const r = el.getBoundingClientRect();
+      if (r.height < 10 || r.height > 80 || r.width < 10 || r.width > 320) return;
+      if (r.left > left + pr.width + 4 || r.right < left - 4) return;         // vodorovně úplně mimo
+      cands.push(r);
+    };
+    for (const el of document.body.children) consider(el);
+    if (typeof document.elementsFromPoint === 'function') {
+      for (const x of [left + 6, left + Math.round(pr.width / 2)]) for (let y = vh - 4; y > Math.max(0, vh - 420); y -= 8) for (const el of document.elementsFromPoint(x, y) || []) { let n = el; for (let i = 0; i < 4 && n && n !== document.body; i++, n = n.parentElement) consider(n); }
+    }
+    let b = 8;
+    for (let i = 0; i < 12; i++) {
+      const top = vh - b - pr.height, bot = vh - b;
+      const hit = cands.find(r => r.top < bot + 4 && r.bottom > top - 4);
+      if (!hit) break;
+      b = Math.round(vh - hit.top + 6);
+    }
+    if (b > vh - pr.height - 40) b = 8;                                        // nahoře už není místo → zůstane dole
+    if (pill.style.bottom !== b + 'px') pill.style.bottom = b + 'px';
+  }
+  let pillTicks = 0;
   // jednou za vteřinu: odpočet + když se výpravy vrátily, otevřít okno
   function tick() {
     const st = loadJSON(ST_KEY, null);
@@ -896,6 +930,8 @@
         const txt = !target ? '🧺 Sběr' : done ? '🧺 Sběr je zpět' : '🧺 ' + hms(left / 1000);
         if (pill.textContent !== txt) pill.textContent = txt;
         pill.style.background = done ? '#c8eab4' : '#fff8e6';
+        if (pillTicks < 12 || pillTicks % 5 === 0) placePill();                 // ostatní skripty svá tlačítka přidávají postupně
+        pillTicks++;
       }
     } else if (pill) pill.style.display = 'none';
     const wait = WATCH_LAG_MS + (document.visibilityState === 'hidden' ? 4000 : 0);   // skrytá záložka dá přednost té, na kterou se díváš
