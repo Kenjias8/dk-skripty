@@ -1,6 +1,17 @@
-// DK – Hromadné posílání surovin (verze pro RYCHLOU VOLBU / mobilní aplikaci)
-// Spuštění z rychlé volby:
-//   javascript:$.getScript('https://kenjias8.github.io/dk-skripty/suroviny.js');void(0);
+// ==UserScript==
+// @name         DK – Hromadné posílání surovin
+// @namespace    kenji.dk
+// @version      2.0
+// @description  Hromadné posílání surovin do jedné vesnice (např. na ražení mincí). Skupiny ze hry určují, ze kterých vesnic se posílá, a kolik v nich zůstane na rekrut. Každé odeslání potvrzuješ kliknutím.
+// @match        https://*.divokekmeny.cz/game.php*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+//
+// Jeden soubor pro obojí (stejný kód na PC i na telefonu):
+//  • z rychlé volby (i na telefonu) – okno se rovnou otevře:
+//      javascript:$.getScript('https://kenjias8.github.io/dk-skripty/suroviny.js');void(0);
+//  • v Tampermonkey – přidá tlačítko „💰 Suroviny“ vlevo dole.
 // Každé kliknutí na „Poslat další“ = jedno odeslání z jedné vesnice.
 // Verze se skupinami (5.12.2026): řádek „Posílat ze skupin“ určuje, ze kterých vesnic se posílá.
 // Rezerva na rekrut (7.12.2026): ve vesnicích zaškrtnutých skupin zůstane zadané množství dřeva / hlíny / železa.
@@ -8,8 +19,9 @@
 (function () {
   'use strict';
 
+  const FROM_TM = typeof GM_info !== 'undefined';   // spuštěno z Tampermonkey (jinak z rychlé volby)
   const gd = window.game_data;
-  if (!gd || !gd.player) { alert('Spusť to ve hře (Divoké kmeny).'); return; }
+  if (!gd || !gd.player) { if (!FROM_TM) alert('Spusť to ve hře (Divoké kmeny).'); return; }
   // druhé kliknutí v rychlé volbě jen znovu otevře okno
   if (window.__dkSuroviny && window.__dkSuroviny.open) { window.__dkSuroviny.open(); return; }
 
@@ -1023,5 +1035,19 @@
   // ================= START =================
   // z rychlé volby: okno se otevře hned
   window.__dkSuroviny = { open };
-  open();
+  // v Tampermonkey: tlačítko vlevo dole, okno se otevře až po kliknutí
+  function injectButton() {
+    if (document.getElementById('dks-btn') || !document.body) return;
+    const btn = document.createElement('button');
+    btn.id = 'dks-btn';
+    btn.type = 'button';
+    btn.textContent = '💰 Suroviny';
+    btn.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99998;padding:8px 12px;font:bold 14px Verdana,Arial;background:#c1a264;' +
+      'border:1px solid #7d510f;border-radius:6px;color:#3b2504;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.35)';
+    btn.onclick = open;
+    document.body.appendChild(btn);
+  }
+  if (!FROM_TM) open();   // z rychlé volby: rovnou otevřít okno
+  else if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', injectButton);
+  else injectButton();
 })();
