@@ -1,12 +1,24 @@
-// DK – Balanc surovin (verze pro RYCHLOU VOLBU / mobilní aplikaci)
-// Spuštění z rychlé volby:
-//   javascript:$.getScript('https://kenjias8.github.io/dk-skripty/balanc.js');void(0);
+// ==UserScript==
+// @name         DK – Balanc surovin
+// @namespace    kenji.dk
+// @version      1.12
+// @description  Vyrovná suroviny mezi vesnicemi na stejná procenta skladu. Skupiny ze hry určují, odkud se posílá, a které vesnice se plní výš. Každé odeslání potvrzuješ kliknutím.
+// @match        https://*.divokekmeny.cz/game.php*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+//
+// Jeden soubor pro obojí (stejný kód na PC i na telefonu):
+//  • z rychlé volby (i na telefonu) – okno se rovnou otevře:
+//      javascript:$.getScript('https://kenjias8.github.io/dk-skripty/balanc.js');void(0);
+//  • v Tampermonkey – přidá tlačítko „⚖️ Balanc“ vlevo dole.
 
 (function () {
   'use strict';
 
+  const FROM_TM = typeof GM_info !== 'undefined';   // spuštěno z Tampermonkey (jinak z rychlé volby)
   const gd = window.game_data;
-  if (!gd || !gd.player) { alert('Spusť to ve hře (Divoké kmeny).'); return; }
+  if (!gd || !gd.player) { if (!FROM_TM) alert('Spusť to ve hře (Divoké kmeny).'); return; }
   if (window.__dkBalanc && window.__dkBalanc.open) { window.__dkBalanc.open(); return; }
 
   // ================= NASTAVENÍ =================
@@ -53,7 +65,7 @@
     try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); }
     catch (e) { return { ...DEFAULTS }; }
   }
-  const VERSION = '1.11';
+  const VERSION = '1.12';
   const STALE_MS = 5 * 60 * 1000;   // po téhle době se údaje před „Poslat vše“ načtou znovu
   let loadedAt = 0;                 // kdy se naposledy načetly vesnice
   const cfg = loadCfg();
@@ -1423,5 +1435,19 @@
   // ================= START =================
   // z rychlé volby: okno se otevře hned; další kliknutí ho jen znovu otevře
   window.__dkBalanc = { open };
-  open();
+  // v Tampermonkey: tlačítko vlevo dole, okno se otevře až po kliknutí
+  function injectButton() {
+    if (document.getElementById('dkb-btn') || !document.body) return;
+    const btn = document.createElement('button');
+    btn.id = 'dkb-btn';
+    btn.type = 'button';
+    btn.textContent = '⚖️ Balanc';
+    btn.style.cssText = 'position:fixed;left:10px;bottom:52px;z-index:99998;padding:8px 12px;font:bold 14px Verdana,Arial;background:#c1a264;' +
+      'border:1px solid #7d510f;border-radius:6px;color:#3b2504;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.35)';
+    btn.onclick = open;
+    document.body.appendChild(btn);
+  }
+  if (!FROM_TM) open();   // z rychlé volby: rovnou otevřít okno
+  else if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', injectButton);
+  else injectButton();
 })();
